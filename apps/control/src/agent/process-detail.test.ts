@@ -72,8 +72,13 @@ describe("process detail", () => {
   });
 
   it("keeps interactive card inputs but never returns install tool output", () => {
-    const hidden = redactStep(step({ kind: "tool", request: { name: "install_mcp", args: { app: "demo" } } }), false);
+    const hidden = redactStep(step({
+      kind: "tool",
+      request: { name: "install_mcp", args: { app: "demo" } },
+      summary: { action: "申请安装应用", target: "demo", outcome: "failed", note: "secret-output" },
+    }), false);
     expect(hidden.request).toMatchObject({ name: "install_mcp", args: { app: "demo" } });
     expect(hidden.response).toBeNull();
+    expect(hidden.summary).toEqual({ action: "申请安装应用", outcome: "failed" });
   });
 });

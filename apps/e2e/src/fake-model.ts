@@ -112,15 +112,17 @@ export function startFakeMachine(port: number, token: string): Promise<import("n
         return;
       }
       let stdout = "ok\n";
+      let code = 0;
       try {
         const parsed = JSON.parse(body) as { cmd?: string };
+        if (parsed.cmd === "exit 3") code = 3;
         const match = parsed.cmd ? /\/home\/bot\/uploads\/\S+/.exec(parsed.cmd)?.[0] : undefined;
         if (match) stdout = `${uploaded.get(match)?.toString("utf8") ?? "missing"}\n`;
       } catch {
         stdout = "ok\n";
       }
       res.writeHead(200, { "content-type": "text/event-stream" });
-      res.end(`data: ${JSON.stringify({ type: "stdout", data: stdout })}\n\ndata: ${JSON.stringify({ type: "exit", code: 0, signal: null, timedOut: false })}\n\n`);
+      res.end(`data: ${JSON.stringify({ type: "stdout", data: stdout })}\n\ndata: ${JSON.stringify({ type: "exit", code, signal: null, timedOut: false })}\n\n`);
     });
   });
   return listen(server, port);
@@ -182,6 +184,11 @@ function script(body: string): string {
     return textSse(`工具读到 ${stdout}，图片是${colors.join("、")}`);
   }
   if (text.includes("e2e-tools")) return tools >= 6 ? textSse("结论已经给出") : toolSse("shell_exec", { cmd: `echo round-${tools}` });
+  if (text.includes("e2e-shell-summary")) {
+    if (tools === 0) return toolSse("shell_exec", { cmd: "true" });
+    if (tools === 1) return toolSse("shell_exec", { cmd: "exit 3" });
+    return textSse("已收到两次命令结果");
+  }
   if (text.includes("e2e-rename")) {
     return tools === 0
       ? toolSse("update_bot_profile", { name: "改名后的助手", bio: "E2E 简介", avatarPath: "/home/bot/face.png" })
