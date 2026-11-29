@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -227,6 +228,15 @@ export async function runSuite(): Promise<void> {
       headers: { "x-vb-csrf": userCsrf },
       data: { alwaysAllow: [] },
     });
+    if (local) {
+      await json(adminApi, `${baseURL}/api/admin/users/${me.id}/process-detail`, { method: "PATCH", headers: { "x-vb-csrf": adminCsrf }, data: { enabled: true } });
+      try {
+        await activityAndShellSummary(page, userApi, baseURL, botId, userCsrf, model);
+      } finally {
+        await json(adminApi, `${baseURL}/api/admin/users/${me.id}/process-detail`, { method: "PATCH", headers: { "x-vb-csrf": adminCsrf }, data: { enabled: false } });
+      }
+      await page.goto(`${baseURL}/b/${botId}`);
+    }
     const renamed = await say(page, botId, "e2e-rename");
     await waitState(userApi, baseURL, renamed.taskId, "succeeded");
     const bot = await json<{ bot: { name: string; avatar: string | null } }>(userApi, `${baseURL}/api/bots/${botId}`);
@@ -421,6 +431,57 @@ async function botExchange(page: Page, api: HttpClient, baseURL: string, botId: 
   } finally {
     const removed = await api.fetch(`${baseURL}/api/bots/${workerId}`, { method: "DELETE", headers: { "x-vb-csrf": csrfToken } });
     if (!removed.ok()) throw new Error(`删除 e2e-worker 失败 ${removed.status()} ${await removed.text()}`);
+  }
+}
+
+async function activityAndShellSummary(page: Page, api: HttpClient, baseURL: string, botId: string, csrfToken: string, model: string): Promise<void> {
+  const headers = { "x-vb-csrf": csrfToken };
+  const { bot: peer } = await json<{ bot: { id: string } }>(api, `${baseURL}/api/bots`, { method: "POST", headers, data: { name: "观察伙伴", model, bio: "空闲中" } });
+  try {
+    const sent = await say(page, botId, "e2e-allow");
+    await waitState(api, baseURL, sent.taskId, "waiting_approval");
+    const { approvals } = await json<{ approvals: Array<{ id: string; taskId: string }> }>(api, `${baseURL}/api/approvals`);
+    const approval = approvals.find((item) => item.taskId === sent.taskId);
+    assert.ok(approval);
+    const card = page.getByTestId("task-approval").getByTestId("approval-item");
+    assert.equal(await card.getByTestId("approval-headline").innerText(), "执行命令 · echo ok");
+    assert.match(await card.getByTestId("approval-risk").innerText(), /Shell 命令 · .*访问网络/);
+    assert.match(await card.locator("pre").innerText(), /"cmd": "echo ok"/);
+    assert.equal(await card.locator("details").count(), 0);
+
+    await page.locator(`.bot-row[href="/b/${peer.id}"]`).click();
+    await page.waitForURL(`${baseURL}/b/${peer.id}`);
+    const waiting = page.locator(`.bot-row[href="/b/${botId}"]`).getByTestId("bot-activity");
+    await waiting.filter({ hasText: "等你批准" }).waitFor();
+    assert.equal(await page.locator(`.bot-row[href="/b/${peer.id}"]`).getByTestId("bot-activity").count(), 0);
+    await json(api, `${baseURL}/api/approvals/${approval.id}/decide`, { method: "POST", headers, data: { decision: "allow" } });
+    await waitState(api, baseURL, sent.taskId, "succeeded");
+    await waiting.waitFor({ state: "detached" });
+
+    await page.locator(`.bot-row[href="/b/${botId}"]`).click();
+    await json(api, `${baseURL}/api/bots/${botId}/approval-settings`, { method: "PUT", headers, data: { alwaysAllow: ["shell"] } });
+    try {
+      const tools = await say(page, botId, "e2e-shell-summary");
+      await waitState(api, baseURL, tools.taskId, "succeeded");
+      for (const [target, outcome, result, raw] of [["true", "ok", "成功 · 退出码 0", "exit=0"], ["exit 3", "failed", "失败 · 退出码 3", "exit=3"]] as const) {
+        const card = page.locator(".tool-card").filter({ has: page.getByText(`执行命令 · ${target}`, { exact: true }) });
+        const status = card.getByTestId("tool-outcome");
+        assert.equal(await status.getAttribute("data-outcome"), outcome);
+        assert.equal(await status.innerText(), result);
+        const detail = card.getByTestId("tool-raw");
+        assert.equal(await detail.locator("pre").isVisible(), false);
+        await detail.getByText("原始输出", { exact: true }).click();
+        assert.match(await detail.locator("pre").innerText(), new RegExp(`^${raw}\\b`));
+      }
+      const steps = page.getByTestId("step-list");
+      await steps.getByText("执行命令 · true · 成功 · 退出码 0", { exact: true }).waitFor();
+      await steps.getByText("执行命令 · exit 3 · 失败 · 退出码 3", { exact: true }).waitFor();
+    } finally {
+      await json(api, `${baseURL}/api/bots/${botId}/approval-settings`, { method: "PUT", headers, data: { alwaysAllow: [] } });
+    }
+    console.log("local e2e: roster wait clears across conversations; shell approval, outcome, original output, and steps verified");
+  } finally {
+    await json(api, `${baseURL}/api/bots/${peer.id}`, { method: "DELETE", headers });
   }
 }
 
