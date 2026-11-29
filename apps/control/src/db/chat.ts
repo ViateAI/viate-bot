@@ -3,7 +3,8 @@ import type { UserScope } from "../scope.js";
 import type { AppDatabase } from "./index.js";
 import { bots, conversations, messages, taskSteps, tasks } from "./schema.js";
 
-const ACTIVE_STATES = ["queued", "running", "waiting_approval", "waiting_takeover", "waiting_input"];
+const ACTIVE_STATES = ["waiting_approval", "waiting_input", "waiting_takeover", "running", "queued"] as const;
+type ActiveState = (typeof ACTIVE_STATES)[number];
 const TERMINAL_TASK_STATES = ["succeeded", "failed", "cancelled", "interrupted"];
 
 export class ConversationBusy extends Error {
@@ -87,14 +88,24 @@ export function chatRepository(db: AppDatabase) {
         .all()
         .map(toConversation);
     },
-    busyBotIds(scope: UserScope): Set<string> {
-      const rows = db
-        .select({ botId: tasks.botId })
-        .from(tasks)
-        .innerJoin(bots, eq(bots.id, tasks.botId))
-        .where(and(eq(bots.userId, scope.userId), isNull(bots.deletedAt), inArray(tasks.state, ACTIVE_STATES)))
-        .all();
-      return new Set(rows.map((row) => row.botId));
+    botActivities(scope: UserScope, includeTool: boolean): Map<string, { state: ActiveState; tool: unknown }> {
+      const rows = db.$client.prepare(`with active as (
+        select t.id, t.bot_id, t.state,
+          row_number() over (partition by t.bot_id order by case t.state
+            ${ACTIVE_STATES.map((state, index) => `when '${state}' then ${index}`).join(" ")}
+          end, t.id desc) as rank
+        from tasks t join bots b on b.id = t.bot_id
+        where b.user_id = ? and b.deleted_at is null and t.state in (${ACTIVE_STATES.map(() => "?").join(", ")})
+      )${includeTool ? `, running_tools as (
+        select s.task_id, s.request_json, row_number() over (partition by s.task_id order by s.seq desc) as rank
+        from task_steps s join active a on a.id = s.task_id and a.rank = 1 and a.state = 'running'
+        where s.kind = 'tool' and s.status = 'running'
+      )` : ""}
+      select a.bot_id as botId, a.state,
+        ${includeTool ? "case when json_valid(s.request_json) then json_extract(s.request_json, '$.name') end" : "null"} as tool
+      from active a ${includeTool ? "left join running_tools s on s.task_id = a.id and s.rank = 1" : ""}
+      where a.rank = 1`).all(scope.userId, ...ACTIVE_STATES) as Array<{ botId: string; state: ActiveState; tool: unknown }>;
+      return new Map(rows.map(({ botId, state, tool }) => [botId, { state, tool }]));
     },
     deleteConversation(scope: UserScope, id: string): Array<{ id: string; createdAt: string }> | undefined {
       if (!this.findConversation(scope, id)) return undefined;
@@ -203,6 +214,14 @@ export function chatRepository(db: AppDatabase) {
       return db.select().from(messages)
         .where(and(eq(messages.conversationId, conversationId), eq(messages.taskId, taskId), eq(messages.role, "assistant")))
         .orderBy(desc(messages.id)).all().map(toMessage);
+    },
+    priorTaskAssistantContents(scope: UserScope, result: MessageRecord): Iterable<{ contentJson: string }> | undefined {
+      if (!result.taskId || !this.findConversation(scope, result.conversationId)) return undefined;
+      // Most results match the latest assistant turn; don't load the whole task in the live path.
+      return db.$client.prepare<[string, string, string], { contentJson: string }>(`
+        select content_json as contentJson from messages
+        where conversation_id = ? and task_id = ? and role = 'assistant' and id < ?
+        order by id desc`).iterate(result.conversationId, result.taskId, result.id);
     },
     /** 模型加载摘要锚点和全部未覆盖消息，不沿用界面的 500 条分页。 */
     listContextMessages(scope: UserScope, conversationId: string): MessageRecord[] | undefined {

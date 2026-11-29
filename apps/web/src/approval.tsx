@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState, type ReactNode } from "react";
-import { api } from "./api.js";
+import { api, type ToolSummary } from "./api.js";
 import { ScanRow } from "./scan-row.js";
 
 export interface Approval {
@@ -9,6 +9,8 @@ export interface Approval {
   tool: string;
   args: unknown;
   summary?: string;
+  headline?: Pick<ToolSummary, "action" | "target">;
+  category?: string | null;
 }
 
 interface InstallCard {
@@ -41,6 +43,14 @@ const quietButton = "ui-btn-ghost border-0 disabled:cursor-not-allowed";
 const alertClass = "ui-alert";
 const detailClass = "grid min-w-0 gap-1 [overflow-wrap:anywhere]";
 const preClass = "pre-scroll max-h-40 whitespace-pre-wrap break-all p-2 text-xs";
+const riskText: Record<string, string> = {
+  shell: "Shell 命令 · 以 bot 用户在 bot 的机器上运行，可读写或删除 bot 有权限的文件、启动进程、访问网络",
+  fs_write: "写入文件 · 会新建或覆盖该路径的文件",
+  bulk_delete: "批量删除 · 会删除列出的全部路径，不可撤销",
+  browser: "浏览器操作 · 在 bot 的浏览器里操作当前网页，可能提交表单或触发网站上的动作",
+  desktop: "桌面操作 · 在 bot 的电脑上操作鼠标或键盘",
+  risky_tool: "高风险应用工具 · 影响范围由该应用决定，参数见下",
+};
 
 export function ApprovalList({ taskId, headingLevel = "h3" }: { taskId?: string; headingLevel?: "h2" | "h3" }) {
   const client = useQueryClient();
@@ -107,7 +117,13 @@ function approvalView(item: Approval): { title: string; details: ReactNode; gran
   if (item.tool === "mcp_call") return mcpCallView(item);
   return {
     title: item.tool,
-    details: <pre className={preClass}>{JSON.stringify(item.args, null, 2)}</pre>,
+    details: (
+      <div className={detailClass}>
+        {item.headline ? <p data-testid="approval-headline">{item.headline.action}{item.headline.target ? ` · ${item.headline.target}` : ""}</p> : null}
+        <p data-testid="approval-risk">{item.category && Object.hasOwn(riskText, item.category) ? riskText[item.category] : "应用工具 · 影响范围由该应用决定，参数见下"}</p>
+        <pre className={preClass}>{JSON.stringify(item.args, null, 2)}</pre>
+      </div>
+    ),
     grant: <p>批准后将执行工具 {item.tool}。</p>,
   };
 }

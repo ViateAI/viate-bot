@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { lazy, Suspense, useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent, type KeyboardEvent } from "react";
-import { api, uploadAttachment, taskLabel, type Bot, type ChatMessage, type MemoryItem, type Step, type Task } from "./api.js";
+import { api, uploadAttachment, taskLabel, type Bot, type ChatMessage, type MemoryItem, type Step, type Task, type ToolSummary } from "./api.js";
 import { AttachmentCards, ComposerSend, PendingAttachments, composerEnterSubmits, reserveIncoming, sendBlocked, withoutSent, type LocalFile, type PendingItem } from "./attachments.js";
 import { showContinueButton } from "./task-limit.js";
 import { activityLine } from "./activity.js";
@@ -15,6 +15,7 @@ import { Routines } from "./routines.js";
 
 // The parser stays out of the first screen. Login and the bot list should not download it.
 const MarkdownView = lazy(() => import("./markdown.js"));
+const TOOL_OUTCOMES = { ok: "成功", failed: "失败", unknown: "无法判断", running: "执行中" };
 
 export function ChatPage({ botId, requestedConversationId }: { botId: string; requestedConversationId?: string | undefined }) {
   const queryClient = useQueryClient();
@@ -534,6 +535,7 @@ export function ChatPage({ botId, requestedConversationId }: { botId: string; re
         <button type="button" className="fixed inset-0 z-20 bg-black/30 lg:hidden" aria-label="关闭资料" onClick={() => setSheet(false)} />
       ) : null}
       <ProfilePanel
+        showProcess={tasks.data?.showProcess === true}
         botId={botId}
         name={name}
         bio={bot.data?.bot.bio ?? ""}
@@ -586,6 +588,7 @@ function ProfilePanel({
   memoryReady,
   onDeleteMemory,
   steps,
+  showProcess,
 }: {
   botId: string;
   name: string;
@@ -607,6 +610,7 @@ function ProfilePanel({
   memoryReady: boolean;
   onDeleteMemory: (id: string) => void;
   steps: Step[];
+  showProcess: boolean;
 }) {
   const closeRef = useRef<HTMLButtonElement>(null);
   const [tab, setTab] = useState<"activity" | "library">("activity");
@@ -684,17 +688,24 @@ function ProfilePanel({
           <section>
             <h3 className="px-1 text-xs text-muted">步骤</h3>
             <ol data-testid="step-list" className="mt-2 grid gap-2">
-              {steps.map((step) => (
-                <li key={step.id}>
-                  <details className="rounded-2xl bg-surface px-3 py-2 text-sm">
-                    <summary className={`cursor-pointer break-all ${step.kind === "compact" ? "text-muted" : ""}`}>
-                      {stepTitle(step)}
-                      {step.kind === "compact" ? "" : ` · ${stepStatusText(step.status)}`}
-                    </summary>
-                    <pre className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-all text-xs text-secondary">{stepBody(step)}</pre>
-                  </details>
-                </li>
-              ))}
+              {steps.map((step) => {
+                const summary = step.kind === "tool" ? step.summary : undefined;
+                const title = summary
+                  ? [summary.action, showProcess ? summary.target : undefined, showProcess ? toolOutcomeText(summary) : TOOL_OUTCOMES[summary.outcome]].filter(Boolean).join(" · ")
+                  : `${stepTitle(step)}${step.kind === "compact" ? "" : ` · ${stepStatusText(step.status)}`}`;
+                return (
+                  <li key={step.id}>
+                    {step.kind === "tool" && !showProcess ? (
+                      <p className="rounded-2xl bg-surface px-3 py-2 text-sm break-all">{title}</p>
+                    ) : (
+                      <details className="rounded-2xl bg-surface px-3 py-2 text-sm">
+                        <summary className={`cursor-pointer break-all ${step.kind === "compact" ? "text-muted" : ""}`}>{title}</summary>
+                        <pre className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-all text-xs text-secondary">{stepBody(step)}</pre>
+                      </details>
+                    )}
+                  </li>
+                );
+              })}
               {steps.length === 0 ? <li className="px-1 text-sm text-muted">还没有步骤</li> : null}
             </ol>
           </section>
@@ -746,16 +757,30 @@ function ProfilePanel({
   );
 }
 
-function MessageItem({ message, previous, botName, avatarUrl, presence }: { message: ChatMessage; previous?: ChatMessage | undefined; botName: string; avatarUrl: string | undefined; presence: "idle" | "live" | "wait" | "hold" }) {
+export function MessageItem({ message, previous, botName, avatarUrl, presence }: { message: ChatMessage; previous?: ChatMessage | undefined; botName: string; avatarUrl: string | undefined; presence: "idle" | "live" | "wait" | "hold" }) {
   const text = messageText(message);
   const stamp = showStamp(message.createdAt, previous?.createdAt) ? formatStamp(message.createdAt) : null;
+  const summary = message.toolSummary;
   return (
     <>
       {stamp ? <li className="py-1 text-center text-xs text-muted">{stamp}</li> : null}
       {message.role === "toolResult" ? (
         <li className="tool-card justify-self-start">
-          <p className="tool-card-title">工具结果{message.toolName ? ` · ${message.toolName}` : ""}{message.isError ? " · 失败" : ""}</p>
-          <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all">{text}</pre>
+          {summary ? (
+            <>
+              <p className="tool-card-title [overflow-wrap:anywhere]" data-testid="tool-summary">{summary.action}{summary.target ? ` · ${summary.target}` : ""}</p>
+              <p className="[overflow-wrap:anywhere]" data-testid="tool-outcome" data-outcome={summary.outcome}>{toolOutcomeText(summary)}</p>
+              <details data-testid="tool-raw" className="mt-1">
+                <summary className="cursor-pointer">原始输出</summary>
+                <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all">{text}</pre>
+              </details>
+            </>
+          ) : (
+            <>
+              <p className="tool-card-title">工具结果{message.toolName ? ` · ${message.toolName}` : ""}{message.isError ? " · 失败" : ""}</p>
+              <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all">{text}</pre>
+            </>
+          )}
         </li>
       ) : message.notice ? (
         message.notice.kind === "bot_message" || message.notice.kind === "bot_reply" ? (
@@ -947,6 +972,11 @@ function stepTitle(step: Step): string {
   if (step.kind === "mcp") return mcpTitle(step);
   if (step.kind === "tool") return toolTitle(step);
   return "模型";
+}
+
+function toolOutcomeText({ outcome, note }: ToolSummary): string {
+  const word = TOOL_OUTCOMES[outcome];
+  return note ? `${word} · ${note}` : word;
 }
 
 function stepStatusText(status: string): string {

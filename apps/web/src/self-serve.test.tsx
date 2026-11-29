@@ -15,10 +15,10 @@ const me = {
   csrf: "tok",
 };
 
-async function sidebar(data: Record<string, unknown>): Promise<string> {
+async function sidebar(data: Record<string, unknown>, bots: unknown[] = []): Promise<string> {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
   client.setQueryData(["me"], data);
-  client.setQueryData(["bots"], { bots: [] });
+  client.setQueryData(["bots"], { bots });
   client.setQueryData(["models"], { models: ["fake"], unrestricted: false });
   const root = createRootRoute({
     component: () => (
@@ -48,6 +48,28 @@ function apps(data: Record<string, unknown>): string {
     </QueryClientProvider>,
   );
 }
+
+it("shows current activity in roster order and restores the bio when it ends", async () => {
+  const cases = [
+    [{ state: "waiting_approval" }, "等你批准", "wait"],
+    [{ state: "waiting_input" }, "等你输入", "wait"],
+    [{ state: "waiting_takeover" }, "等你接管", "hold"],
+    [{ state: "queued" }, "排队中", "live"],
+    [{ state: "running", label: "正在执行命令" }, "正在执行命令", "live"],
+    [{ state: "running" }, "处理中", "live"],
+    [null, "简介 6", "idle"],
+  ] as const;
+  const bots = cases.map(([activity], i) => ({ id: `b${i}`, name: `伙伴 ${i}`, bio: `简介 ${i}`, instructions: "", model: "fake", activity }));
+  const html = await sidebar({ ...me, provisioned: true }, bots);
+  expect(Array.from(html.matchAll(/data-testid="bot-activity" data-state="([^"]+)">([^<]+)/g), ([, state, text]) => ({ state, text })))
+    .toEqual(cases.flatMap(([activity, text]) => activity ? [{ state: activity.state, text }] : []));
+  expect(Array.from(html.matchAll(/ava-(wait|hold|live|idle)\b/g), ([, presence]) => presence)).toEqual(cases.map(([, , presence]) => presence));
+  expect(html).toContain("简介 6");
+  expect(html).not.toContain("简介 0");
+  const idle = await sidebar({ ...me, provisioned: true }, bots.map((bot) => ({ ...bot, activity: null })));
+  expect(idle).not.toContain("bot-activity");
+  expect(idle).toContain("简介 0");
+});
 
 describe("self-serve surfaces", () => {
   it("keeps the admin contact notice when self-serve is off", async () => {

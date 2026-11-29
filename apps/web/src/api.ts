@@ -68,7 +68,7 @@ export interface Bot {
   model: string;
   instructions: string;
   updatedAt?: string;
-  busy?: boolean;
+  activity?: { state: "waiting_approval" | "waiting_input" | "waiting_takeover" | "queued" | "running"; label?: string } | null;
   primary?: boolean;
 }
 
@@ -86,6 +86,13 @@ export interface AttachmentView {
   kind: "image" | "file";
 }
 
+export interface ToolSummary {
+  action: string;
+  target?: string;
+  outcome: "ok" | "failed" | "unknown" | "running";
+  note?: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: string;
@@ -94,8 +101,10 @@ export interface ChatMessage {
   createdAt: string;
   attachments?: AttachmentView[];
   toolCalls?: Array<{ id: string; name: string; arguments: unknown }>;
+  toolCallId?: string;
   toolName?: string;
   isError?: boolean;
+  toolSummary?: ToolSummary;
   notice?: { kind: string; noticeId: string; peerBotId?: string; peerName?: string; peerConversationId?: string; shown?: boolean };
 }
 
@@ -116,6 +125,7 @@ export interface Step {
   status: string;
   request: unknown;
   response: unknown;
+  summary?: ToolSummary;
 }
 
 export function taskLabel(state: string, machine: "starting" | "ready" | "idle", error?: string | null, waitingRate?: boolean): string {

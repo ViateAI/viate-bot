@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
 import type { Browser, Locator, Page } from "playwright-core";
 
 const first = { id: "first", name: "alpha", source: "catalog", visibility: "all", userIds: [], versions: [] };
@@ -316,6 +318,73 @@ const cases = {
     await visible(row.getByRole("cell", { name: email, exact: true }));
     await visible(row.getByTestId("quota-editor"));
     await noOverflow(page);
+  },
+
+  async "roster activity, tool outcomes, and approval context fit narrow and wide layouts"(page: Page, baseURL: string) {
+    await fixtures(page, { isAdmin: false });
+    const bot = { id: "b1", name: "文件伙伴", bio: "整理报告与附件", instructions: "", avatar: null, model: "test", primary: true, activity: null };
+    const bots = [bot, ...[
+      ["审批伙伴", { state: "waiting_approval" }],
+      ["输入伙伴", { state: "waiting_input" }],
+      ["接管伙伴", { state: "waiting_takeover" }],
+      ["排队伙伴", { state: "queued" }],
+      ["运行伙伴", { state: "running", label: "正在执行命令" }],
+      ["后台伙伴", { state: "running" }],
+    ].map(([name, activity], index) => ({ ...bot, id: `peer-${index}`, name, activity, primary: false }))];
+    const samples = [
+      { action: "写入文件", target: "/tmp/reports/weekly-summary.md", outcome: "ok", note: "42 字节" },
+      { action: "执行命令", target: "exit 3", outcome: "failed", note: "退出码 3" },
+      { action: "调用应用工具", target: "日历 · 更新日程", outcome: "unknown", note: "远端未确认" },
+    ];
+    const messages = samples.map((toolSummary, index) => ({ id: `r${index}`, role: "toolResult", text: "仅在展开时可见的测试原文", taskId: "test-task", createdAt: stamp, toolSummary }));
+    const approval = { id: "test-approval", taskId: "test-task", tool: "shell_exec", category: "shell", args: { cmd: "ls -l /tmp/reports", cwd: "/tmp" }, headline: { action: "执行命令", target: "ls -l /tmp/reports（在 /tmp）" } };
+    await page.route("**/api/bots", (route) => route.fulfill({ json: { bots } }));
+    await page.route("**/api/bots/b1", (route) => route.fulfill({ json: { bot } }));
+    await page.route("**/api/bots/b1/conversations", (route) => route.fulfill({ json: { conversations: [{ id: "c1" }] } }));
+    await page.route("**/api/bots/b1/routines", (route) => route.fulfill({ json: { routines: [] } }));
+    await page.route("**/api/bots/b1/approval-rules", (route) => route.fulfill({ json: { rules: [] } }));
+    await page.route("**/api/conversations/c1/tasks", (route) => route.fulfill({ json: { tasks: [], showProcess: true } }));
+    await page.route("**/api/conversations/c1/messages", (route) => route.fulfill({ json: { messages } }));
+    await page.route("**/api/approvals", (route) => route.fulfill({ json: { approvals: [approval] } }));
+
+    const shots = process.env.VB_E2E_SHOTS;
+    const dir = shots ? join(shots, "activity-and-tool-summary") : undefined;
+    if (dir) mkdirSync(dir, { recursive: true });
+    const widths = dir ? [1440, 1280, 375] : [1440, 375];
+    for (const width of widths) {
+      await page.setViewportSize({ width, height: width === 375 ? 812 : 900 });
+      for (const theme of dir ? ["light", "dark"] : ["light"]) {
+        await page.goto(`${baseURL}/b/b1`);
+        await visible(page.getByTestId("tool-outcome").last());
+        const themeSwitch = page.getByRole("button", { name: theme === "dark" ? "夜航" : "晨雾", exact: true });
+        if (await themeSwitch.isVisible()) await themeSwitch.click();
+        assert.equal(await page.locator("html").getAttribute("data-theme"), theme);
+        assert.deepEqual(await page.getByTestId("tool-outcome").allInnerTexts(), ["成功 · 42 字节", "失败 · 退出码 3", "无法判断 · 远端未确认"]);
+        assert.equal(await page.locator("[data-testid=tool-raw][open]").count(), 0);
+        await noOverflow(page);
+        assert.equal(await page.locator(".tool-card").evaluateAll((cards) => cards.every((card) => {
+          const box = card.getBoundingClientRect();
+          const thread = card.closest("[data-testid=transcript]")!.getBoundingClientRect();
+          return card.scrollWidth === card.clientWidth && box.left >= thread.left && box.right <= thread.right + 1 && box.top >= thread.top && box.bottom <= thread.bottom + 1;
+        })), true, "摘要卡片应完整落在对话范围内");
+        if (dir) await page.screenshot({ path: join(dir, `results-${width}-${theme}.png`), animations: "disabled" });
+
+        if (width === 375) await page.goto(baseURL);
+        await visible(page.getByText("等你批准", { exact: true }));
+        assert.deepEqual(await page.getByTestId("bot-activity").allInnerTexts(), ["等你批准", "等你输入", "等你接管", "排队中", "正在执行命令", "处理中"]);
+        await noOverflow(page);
+        if (dir && width === 375) await page.screenshot({ path: join(dir, `roster-${width}-${theme}.png`), animations: "disabled" });
+
+        await page.goto(`${baseURL}/approvals`);
+        const card = page.getByTestId("approval-item");
+        await visible(card.getByTestId("approval-headline"));
+        await visible(card.getByTestId("approval-risk"));
+        await visible(card.locator("pre"));
+        assert.equal(await card.locator("details").count(), 0);
+        await noOverflow(page);
+        if (dir) await page.screenshot({ path: join(dir, `approval-${width}-${theme}.png`), animations: "disabled" });
+      }
+    }
   },
 
   async "chat tables wrap prose but scroll many columns and long code locally"(page: Page, baseURL: string) {

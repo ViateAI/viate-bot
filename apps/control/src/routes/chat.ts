@@ -3,10 +3,10 @@ import { existsSync, readFileSync } from "node:fs";
 import { avatarFile } from "../agent/profile-tool.js";
 import type { ChatService } from "../agent/service.js";
 import { ChatError } from "../agent/service.js";
-import { messageView, stepView, taskView } from "../agent/view.js";
+import { messageView, processMessageViews, stepView, taskView } from "../agent/view.js";
 import { attachBotMessageCards } from "../agent/bot-messaging.js";
 import { taskRateWaiting } from "../model-rate.js";
-import { redactMessage, redactMessages, redactStep, userShowsProcess } from "../agent/process-detail.js";
+import { knownToolLabel, redactMessage, redactMessages, redactStep, userShowsProcess } from "../agent/process-detail.js";
 import { reportedElapsedMs } from "../task-limits.js";
 import { authenticated } from "../auth.js";
 import { BotRejected, createBot, deleteBot } from "../bot-service.js";
@@ -57,9 +57,13 @@ export function registerChatRoutes(app: FastifyInstance, deps: ChatRouteDeps): v
   app.get("/api/bots", async (request, reply) => {
     const scope = scopeOf(request, reply);
     if (!scope) return;
-    const busy = chat.busyBotIds(scope);
+    const activities = chat.botActivities(scope, userShowsProcess(deps.db, scope));
     const primaryId = bots.primaryId(scope);
-    return { bots: bots.list(scope).map((bot) => ({ ...botView(bot, bot.id === primaryId), busy: busy.has(bot.id) })) };
+    return { bots: bots.list(scope).map((bot) => {
+      const active = activities.get(bot.id);
+      const label = typeof active?.tool === "string" ? knownToolLabel(active.tool) : undefined;
+      return { ...botView(bot, bot.id === primaryId), activity: active ? { state: active.state, ...(label ? { label } : {}) } : null };
+    }) };
   });
 
   app.post("/api/bots", async (request, reply) => {
@@ -189,8 +193,12 @@ export function registerChatRoutes(app: FastifyInstance, deps: ChatRouteDeps): v
     const rows = chat.listMessages(scope, request.params.id);
     if (!rows) return reply.code(404).send({ error: "找不到对话" });
     const detail = userShowsProcess(deps.db, scope);
+    if (detail) {
+      const messages = processMessageViews(rows, (row) => chat.priorTaskAssistantContents(scope, row));
+      return { messages: attachBotMessageCards(deps.db, scope, messages) };
+    }
     const tasks = (chat.listTasks(scope, request.params.id) ?? []).map(taskView);
-    return { messages: attachBotMessageCards(deps.db, scope, redactMessages(rows.map(messageView), tasks, detail)) };
+    return { messages: attachBotMessageCards(deps.db, scope, redactMessages(rows.map(messageView), tasks, false)) };
   });
 
   app.get<{ Params: { id: string } }>("/api/conversations/:id/tasks", async (request, reply) => {
@@ -214,8 +222,11 @@ export function registerChatRoutes(app: FastifyInstance, deps: ChatRouteDeps): v
     if (!scope) return;
     const row = chat.findMessage(scope, request.params.id);
     if (!row) return reply.code(404).send({ error: "找不到消息" });
+    if (userShowsProcess(deps.db, scope)) {
+      const messages = processMessageViews([row], (result) => chat.priorTaskAssistantContents(scope, result));
+      return { message: attachBotMessageCards(deps.db, scope, messages)[0] };
+    }
     const view = messageView(row);
-    if (userShowsProcess(deps.db, scope)) return { message: attachBotMessageCards(deps.db, scope, [view])[0] };
     const tasks = (chat.listTasks(scope, row.conversationId) ?? []).map(taskView);
     const messages = (chat.listMessages(scope, row.conversationId) ?? []).map(messageView);
     const redacted = redactMessage(view, messages, tasks, false);

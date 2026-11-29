@@ -48,11 +48,16 @@ export function userShowsProcess(db: AppDatabase, scope: UserScope): boolean {
 }
 
 export function toolLabel(name: string): string {
-  return TOOL_LABELS[name] ?? "正在处理";
+  return knownToolLabel(name) ?? "正在处理";
+}
+
+export function knownToolLabel(name: string): string | undefined {
+  return Object.hasOwn(TOOL_LABELS, name) ? TOOL_LABELS[name] : undefined;
 }
 
 export function redactStep(step: StepView, detail: boolean): StepView {
   if (detail) return step;
+  if (step.summary) step = { ...step, summary: { action: step.summary.action, outcome: step.summary.outcome } };
   const request = record(step.request);
   const name = typeof request?.name === "string" ? request.name : "";
   if (FULL_TOOLS.has(name)) return { ...step, response: null };

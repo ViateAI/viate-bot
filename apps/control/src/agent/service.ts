@@ -66,7 +66,8 @@ import { machineTools } from "./tools.js";
 import { createSendFileTool } from "./file-send-tool.js";
 import { attachBotMessageCards, createSendToBotTool, openBotMessageText, recordTerminalReply, replyConversationId, type TerminalReply } from "./bot-messaging.js";
 import { deliveryProblem, earliestQueued, findBotMessage, markBotMessage, queuedRecipientIds, taskHop, type BotMessageRow } from "../db/bot-messages.js";
-import { assistantText, loadTranscript, loadTranscriptEntries, messageView, stepView, storedContent, taskView, withoutImages } from "./view.js";
+import { assistantText, loadTranscript, loadTranscriptEntries, messageView, processMessageViews, stepView, storedContent, taskView, withoutImages } from "./view.js";
+import { INTERRUPTED_TOOL, UNCONFIRMED_TOOL } from "./tool-summary.js";
 import { foldNoticeEntries } from "./notices.js";
 import { buildModel, type GatewayTask } from "../gateway/stream.js";
 import { userScope, type UserScope } from "../scope.js";
@@ -76,7 +77,6 @@ import type { UploadStorage } from "../uploads/storage.js";
 import { claimUploads, clearUnclaimedDeliveries, deliveredUploadIds, findOwnedUpload, markUploadDelivered, readAttachments, UploadRejected, type AttachmentRef } from "../uploads/store.js";
 import { uploadPredatesStorage } from "../uploads/switch.js";
 
-const INTERRUPTED_TOOL = "执行被中断，结果未知";
 const TEXT_LIMIT = 32_000;
 
 export class ChatError extends Error {
@@ -294,7 +294,7 @@ export function recoverInterruptedTasks(db: AppDatabase, now = new Date()): numb
       );
       const last = transcript.findLast((message) => message.role === "assistant");
       const unconfirmed = chat.findTask(scope, meta.id)?.error === "remote_unconfirmed";
-      const text = unconfirmed ? "远端是否已停止未确认" : INTERRUPTED_TOOL;
+      const text = unconfirmed ? UNCONFIRMED_TOOL : INTERRUPTED_TOOL;
       if (last?.role === "assistant") {
         for (const block of last.content) {
           if (block.type !== "toolCall" || answered.has(block.id)) continue;
@@ -319,7 +319,7 @@ export function recoverInterruptedTasks(db: AppDatabase, now = new Date()): numb
         if (step.kind === "tool" && step.status === "running") {
           chat.finishStep(scope, step.id, {
             status: "interrupted",
-            responseJson: JSON.stringify({ text: INTERRUPTED_TOOL }),
+            responseJson: JSON.stringify({ text, isError: true }),
           });
         }
       }
@@ -1561,7 +1561,7 @@ export function createChatService(deps: ChatServiceDeps) {
       if (!stepId) return seq;
       const text = veil(toolText(event.result));
       const status = event.isError ? "failed" : "succeeded";
-      const responseJson = json({ text, isError: event.isError });
+      const responseJson = json({ text, isError: event.isError, details: event.result.details });
       chat.finishStep(scope, stepId, { status, responseJson });
       const current = chat.listSteps(scope, live.id)?.find((step) => step.id === stepId);
       if (current) publishStep(live.conversationId, current);
@@ -1770,8 +1770,8 @@ export function createChatService(deps: ChatServiceDeps) {
   function publishMessage(conversationId: string, messageId: string, scope: UserScope): void {
     const row = chat.findMessage(scope, messageId);
     if (!row) return;
-    const view = messageView(row);
     if (!userShowsProcess(deps.db, scope)) {
+      const view = messageView(row);
       const tasks = (chat.listTasks(scope, conversationId) ?? []).map(taskView);
       const messages = (chat.listMessages(scope, conversationId) ?? []).map(messageView);
       const redacted = redactMessage(view, messages, tasks, false);
@@ -1780,7 +1780,8 @@ export function createChatService(deps: ChatServiceDeps) {
       if (card) deps.hub.publish(conversationId, { type: "message", conversationId, message: card });
       return;
     }
-    const [card] = attachBotMessageCards(deps.db, scope, [view]);
+    const messages = processMessageViews([row], (result) => chat.priorTaskAssistantContents(scope, result));
+    const [card] = attachBotMessageCards(deps.db, scope, messages);
     if (card) deps.hub.publish(conversationId, { type: "message", conversationId, message: card });
   }
 
