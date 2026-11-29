@@ -1,8 +1,9 @@
 import type { FastifyInstance } from "fastify";
+import { toolHeadline } from "../agent/tool-summary.js";
 import { authenticated } from "../auth.js";
 import { approvalRuleRepository, ruleExpiry } from "../db/approval-rules.js";
 import type { AppDatabase } from "../db/index.js";
-import { readBotSettings } from "../m2/risk.js";
+import { classifyTool, readBotSettings } from "../m2/risk.js";
 import { userScope } from "../scope.js";
 import type { ApprovalGate } from "./gate.js";
 import { parseRuleMatch, ruleFromApproval } from "./rules.js";
@@ -14,7 +15,10 @@ export function registerApprovalRoutes(app: FastifyInstance, deps: { db: AppData
     const rows = deps.db.$client.prepare(`select a.id, a.task_id as taskId, a.tool, a.summary, a.args_json as argsJson
       from approvals a join tasks t on t.id=a.task_id join bots b on b.id=t.bot_id
       where b.user_id=? and a.state='pending'`).all(auth.user.id) as Array<{ id: string; taskId: string; tool: string; summary: string; argsJson: string }>;
-    return { approvals: rows.map(({ argsJson, ...row }) => ({ ...row, args: JSON.parse(argsJson) as unknown })) };
+    return { approvals: rows.map(({ argsJson, ...row }) => {
+      const args: unknown = JSON.parse(argsJson);
+      return { ...row, args, headline: toolHeadline(row.tool, args), category: classifyTool(row.tool, args) ?? null };
+    }) };
   });
   app.post<{ Params: { id: string } }>("/api/approvals/:id/decide", async (request, reply) => {
     const auth = authenticated.get(request);

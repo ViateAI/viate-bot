@@ -2,6 +2,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
 import type { MessageRecord, StepRecord, TaskRecord } from "../db/chat.js";
 import type { AttachmentRef } from "../uploads/store.js";
+import { summarizeTool, type ToolSummary } from "./tool-summary.js";
 
 export interface MessageView {
   id: string;
@@ -14,6 +15,7 @@ export interface MessageView {
   toolCallId?: string;
   toolName?: string;
   isError?: boolean;
+  toolSummary?: ToolSummary;
   notice?: { kind: string; noticeId: string; peerBotId?: string; peerName?: string; peerConversationId?: string; shown?: boolean };
 }
 
@@ -36,11 +38,38 @@ export interface StepView {
   status: string;
   request: unknown;
   response: unknown;
+  summary?: ToolSummary;
   startedAt: string;
   endedAt: string | null;
 }
 
 export function messageView(row: MessageRecord): MessageView {
+  return renderMessage(row);
+}
+
+/** The latest preceding call in the same task owns the result, even when call IDs are reused. */
+export function processMessageViews(rows: MessageRecord[], priorCalls: (result: MessageRecord) => Iterable<{ contentJson: string }> | undefined): MessageView[] {
+  const seen = new Map<string, unknown>();
+  return rows.map((row) => {
+    const view = renderMessage(row, (id, name) => {
+      const key = JSON.stringify([row.taskId, id, name]);
+      if (seen.has(key)) return seen.get(key);
+      // Single-message reads and the first visible results of a paged transcript may lack the call.
+      for (const prior of priorCalls(row) ?? []) {
+        const pi = parseContent(prior.contentJson).pi;
+        if (pi?.role !== "assistant") continue;
+        for (const call of pi.content) {
+          if (call.type === "toolCall" && call.id === id && call.name === name) return call.arguments;
+        }
+      }
+      return undefined;
+    });
+    for (const call of view.toolCalls ?? []) seen.set(JSON.stringify([row.taskId, call.id, call.name]), call.arguments);
+    return view;
+  });
+}
+
+function renderMessage(row: MessageRecord, toolArgs?: (id: string, name: string) => unknown): MessageView {
   const parsed = parseContent(row.contentJson);
   const view: MessageView = {
     id: row.id,
@@ -61,6 +90,13 @@ export function messageView(row: MessageRecord): MessageView {
     view.toolCallId = pi.toolCallId;
     view.toolName = pi.toolName;
     view.isError = pi.isError;
+    if (toolArgs && typeof pi.toolName === "string") {
+      view.toolSummary = summarizeTool({
+        name: pi.toolName,
+        args: toolArgs(pi.toolCallId, pi.toolName),
+        result: { text: view.text, isError: pi.isError, details: pi.details },
+      });
+    }
   }
   return view;
 }
@@ -79,7 +115,7 @@ export function taskView(row: TaskRecord): TaskView {
 }
 
 export function stepView(row: StepRecord): StepView {
-  return {
+  const view: StepView = {
     id: row.id,
     taskId: row.taskId,
     seq: row.seq,
@@ -90,6 +126,19 @@ export function stepView(row: StepRecord): StepView {
     startedAt: row.startedAt,
     endedAt: row.endedAt,
   };
+  if (row.kind === "tool") {
+    const request = view.request as { name?: unknown; args?: unknown } | null;
+    const response = view.response as { text?: unknown; isError?: unknown; details?: unknown } | null;
+    const result = typeof response?.text === "string" && typeof response.isError === "boolean"
+      ? { text: response.text, isError: response.isError, details: response.details }
+      : undefined;
+    view.summary = summarizeTool({ name: typeof request?.name === "string" ? request.name : "", args: request?.args, status: row.status, ...(result ? { result } : {}) });
+    if (response && typeof response === "object" && Object.hasOwn(response, "details")) {
+      const { details: _details, ...raw } = response;
+      view.response = raw;
+    }
+  }
+  return view;
 }
 
 export function loadTranscript(rows: MessageRecord[]): AgentMessage[] {

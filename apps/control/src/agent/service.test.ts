@@ -20,7 +20,7 @@ import { createRuntime } from "../compose.js";
 import { ulid } from "../id.js";
 import { setToolHooks } from "./hooks.js";
 import { recoverInterruptedTasks } from "./service.js";
-import { loadTranscript, storedContent } from "./view.js";
+import { loadTranscript, processMessageViews, stepView, storedContent } from "./view.js";
 import { argsHash } from "../m2/risk.js";
 import { terminalErrorClass } from "../m2/events.js";
 import { adminOverview } from "../ops/report.js";
@@ -906,6 +906,8 @@ describe("task runner", () => {
     expect(chat.findTask(scope, task.id)?.state).toBe("interrupted");
     const messages = chat.listMessages(scope, conversation.id) ?? [];
     expect(messages.filter((message) => message.contentJson.includes("执行被中断，结果未知"))).toHaveLength(1);
+    expect(processMessageViews(messages, () => undefined).find((message) => message.role === "toolResult")?.toolSummary)
+      .toMatchObject({ outcome: "unknown", note: "已中断" });
     expect(recoverInterruptedTasks(ctx.db)).toBe(0);
     expect(chat.listMessages(scope, conversation.id)?.filter((message) => message.contentJson.includes("执行被中断，结果未知"))).toHaveLength(1);
     const { service } = await appFor(ctx, config, { host: "127.0.0.1", port: machinePort, token: "machine" });
@@ -953,11 +955,18 @@ describe("task runner", () => {
       contentJson: storedContent(assistant, ""),
       taskId: task.id,
     });
+    chat.insertStep(scope, {
+      id: ulid(), taskId: task.id, seq: 1, kind: "tool", status: "running",
+      requestJson: JSON.stringify({ name: "remote_tool", args: {}, toolCallId: "call_remote" }),
+    });
     expect(recoverInterruptedTasks(ctx.db)).toBe(1);
     expect(chat.findTask(scope, task.id)).toMatchObject({ state: "interrupted", error: "remote_unconfirmed" });
     const messages = chat.listMessages(scope, conversation.id) ?? [];
     expect(messages.some((message) => message.contentJson.includes("远端是否已停止未确认"))).toBe(true);
     expect(messages.some((message) => message.contentJson.includes("执行被中断，结果未知"))).toBe(false);
+    expect(processMessageViews(messages, () => undefined).find((message) => message.role === "toolResult")?.toolSummary)
+      .toMatchObject({ outcome: "unknown", note: "远端未确认" });
+    expect(chat.listSteps(scope, task.id)?.map(stepView)[0]?.summary).toMatchObject({ outcome: "unknown", note: "远端未确认" });
   });
 
   it("lets a beforeToolCall hook block execution", async () => {

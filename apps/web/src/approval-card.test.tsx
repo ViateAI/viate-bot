@@ -41,6 +41,14 @@ const installSummary = JSON.stringify({
 const publishWarning = "批准后会提交给管理员审核，通过后所有用户可见可安装。";
 
 describe("ApprovalCard", () => {
+  it("keeps the generic command, object, risk, and scope outside collapsible details", () => {
+    const html = markup({ id: "shell", taskId: "t", tool: "shell_exec", args: { cmd: "true", cwd: "/tmp" }, headline: { action: "执行命令", target: "true（在 /tmp）" }, category: "shell" });
+    expect(html).toMatch(/data-testid="approval-headline">执行命令 · true（在 \/tmp）<\/p>/);
+    expect(html).toMatch(/data-testid="approval-risk">Shell 命令 · 以 bot 用户在 bot 的机器上运行.*访问网络<\/p>/);
+    expect(html).toMatch(/<pre[^>]*>[^<]*&quot;cmd&quot;: &quot;true&quot;[^<]*<\/pre>/s);
+    expect(html).not.toContain("<details");
+  });
+
   it("states the tool grant before allow", () => {
     const html = markup({ id: "shell", taskId: "task-1", tool: "shell_exec", args: { cmd: `echo ${"x".repeat(80)}` } });
     expectGrantBeforeAllow(html, "shell", "批准后将执行工具 shell_exec。");

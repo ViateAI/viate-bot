@@ -3,7 +3,7 @@ import { Link, useNavigate } from "@tanstack/react-router";
 import { useState, type FormEvent } from "react";
 import { api, type Bot, type Me } from "./api.js";
 import { botAvatarUrl } from "./avatar-url.js";
-import { BotMark } from "./presence.js";
+import { BotMark, presenceFromTask } from "./presence.js";
 
 /** Suggestions when the server publishes no whitelist. Creation still accepts any name. */
 const suggestedModels = ["grok-4.7", "grok-4", "grok-4-fast", "grok-3"];
@@ -30,6 +30,13 @@ function preview(bot: Bot): string {
 }
 
 const field = "ui-field";
+const activityText = {
+  waiting_approval: "等你批准",
+  waiting_input: "等你输入",
+  waiting_takeover: "等你接管",
+  queued: "排队中",
+  running: "处理中",
+};
 
 export function BotSidebar({ activeId }: { activeId?: string | undefined }) {
   const navigate = useNavigate();
@@ -190,6 +197,8 @@ export function BotSidebar({ activeId }: { activeId?: string | undefined }) {
               <ul className="grid gap-1">
                 {listed.map((bot) => {
                   const selected = bot.id === activeId;
+                  const activity = bot.activity;
+                  const presence = presenceFromTask(activity?.state);
                   return (
                     <li key={bot.id}>
                       <Link
@@ -198,14 +207,16 @@ export function BotSidebar({ activeId }: { activeId?: string | undefined }) {
                         aria-current={selected ? "page" : undefined}
                         className={`bot-row flex items-center gap-2.5 rounded-xl py-1.5 pr-2 pl-3.5 ${selected ? "is-selected bg-active" : "hover:bg-hover"}`}
                       >
-                        <BotMark name={bot.name} avatarUrl={botAvatarUrl(bot.id, bot.avatar, bot.updatedAt)} presence={bot.busy ? "live" : "idle"} className="size-10 text-xs" />
+                        <BotMark name={bot.name} avatarUrl={botAvatarUrl(bot.id, bot.avatar, bot.updatedAt)} presence={presence} className="size-10 text-xs" />
                         <span className="min-w-0">
                           <span className="flex min-w-0 items-center gap-2">
                             <span className="truncate text-[15px] font-medium text-fg">{bot.name}</span>
                             {bot.primary ? <span data-testid="primary-bot" className="shrink-0 rounded bg-active px-1.5 py-0.5 text-[11px] font-medium text-primary">主 bot</span> : null}
-                            {bot.busy ? <span data-testid="bot-busy" aria-label="进行中" className="size-1.5 shrink-0 rounded-full bg-primary motion-safe:animate-pulse" /> : null}
+                            {activity ? <span data-testid="bot-busy" aria-label="进行中" className="size-1.5 shrink-0 rounded-full bg-primary motion-safe:animate-pulse" /> : null}
                           </span>
-                          <span className="block truncate text-sm text-muted">{preview(bot)}</span>
+                          <span className={`block truncate text-sm ${presence === "wait" || presence === "hold" ? "text-amber-fg" : "text-muted"}`}>
+                            {activity ? <span data-testid="bot-activity" data-state={activity.state}>{activity.label ?? activityText[activity.state]}</span> : preview(bot)}
+                          </span>
                         </span>
                       </Link>
                     </li>

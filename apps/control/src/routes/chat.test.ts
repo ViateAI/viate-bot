@@ -153,6 +153,12 @@ describe("chat http and websocket", () => {
       headers: { cookie: cookie(alice.token) },
     });
     expect(task.json().task.state).toBe("succeeded");
+    const summary = { action: "执行命令", target: "uname -a && id", outcome: "ok", note: "退出码 0" };
+    const tool = messages.json().messages.find((item: { role: string }) => item.role === "toolResult");
+    expect(tool).toMatchObject({ toolCallId: "call_1", toolSummary: summary });
+    expect(steps.json().steps.find((item: { kind: string }) => item.kind === "tool")?.summary).toEqual(summary);
+    const single = await app.inject({ url: `/api/messages/${tool.id}`, headers: { cookie: cookie(alice.token) } });
+    expect(single.json().message.toolSummary).toEqual(summary);
     const dumped = JSON.stringify({ messages: messages.json(), steps: steps.json(), task: task.json() });
     expect(dumped).toContain("命令结果已经回来了");
     expect(dumped).toContain("Linux test");
@@ -182,6 +188,9 @@ describe("chat http and websocket", () => {
     });
     expect(quiet).not.toContain("uname");
     expect(hiddenSteps.json().steps.some((step: { request?: { label?: string } }) => step.request?.label === "正在执行命令")).toBe(true);
+    expect(hiddenSteps.json().steps.find((item: { kind: string }) => item.kind === "tool")?.summary).toEqual({ action: "执行命令", outcome: "ok" });
+    const hiddenSingle = await app.inject({ url: `/api/messages/${tool.id}`, headers: { cookie: cookie(alice.token) } });
+    expect(hiddenSingle.statusCode).toBe(404);
     for (const path of [
       `/api/bots/${botId}`,
       `/api/conversations/${body.conversationId}`,
@@ -190,6 +199,39 @@ describe("chat http and websocket", () => {
     ]) {
       const foreign = await app.inject({ method: "GET", url: path, headers: { cookie: cookie(bob.token) } });
       expect(foreign.statusCode, path).toBe(404);
+    }
+  });
+
+  it("pairs paged and single tool results with the preceding call from the same task", async () => {
+    const { app, ctx, alice } = await boot({}, { host: "127.0.0.1", port: 9, token: "token-a" });
+    const headers = { cookie: cookie(alice.token), "x-vb-csrf": alice.csrf };
+    const created = await app.inject({ method: "POST", url: "/api/bots", headers, payload: { name: "Ada", model: "gpt-test" } });
+    expect(created.statusCode).toBe(201);
+    ctx.db.$client.prepare("update users set show_process=1 where id='user-a'").run();
+    ctx.db.$client.prepare("insert into conversations (id,bot_id,title,created_at,updated_at) values ('history',?,'历史','2026-01-01','2026-01-01')").run(created.json().bot.id);
+    const insert = ctx.db.$client.prepare("insert into messages (id,conversation_id,role,content_json,task_id,created_at) values (?,'history',?,?,?,'2026-01-01')");
+    const assistant = (cmd: string) => JSON.stringify({ text: "", pi: { role: "assistant", content: [{ type: "toolCall", id: "reused", name: "shell_exec", arguments: { cmd } }] } });
+    const tool = (code: number) => JSON.stringify({ text: `exit=${code}`, pi: { role: "toolResult", toolCallId: "reused", toolName: "shell_exec", isError: false, details: { code } } });
+    insert.run("000", "assistant", assistant("first call"), "task");
+    insert.run("001", "assistant", assistant("other task"), "other");
+    insert.run("002", "toolResult", tool(0), "task");
+    insert.run("003", "assistant", assistant("second call"), "task");
+    insert.run("004", "toolResult", tool(3), "task");
+    for (let index = 5; index <= 501; index += 1) insert.run(String(index).padStart(3, "0"), "user", "后续指令", null);
+
+    const expected = [
+      { id: "002", toolSummary: { action: "执行命令", target: "first call", outcome: "ok", note: "退出码 0" } },
+      { id: "004", toolSummary: { action: "执行命令", target: "second call", outcome: "failed", note: "退出码 3" } },
+    ];
+    const list = await app.inject({ url: "/api/conversations/history/messages", headers });
+    expect(list.statusCode).toBe(200);
+    const messages = list.json().messages as Array<{ id: string; role: string }>;
+    expect(messages[0]?.id).toBe("002");
+    expect(messages.filter((message) => message.role === "toolResult")).toMatchObject(expected);
+    for (const message of expected) {
+      const single = await app.inject({ url: `/api/messages/${message.id}`, headers });
+      expect(single.statusCode).toBe(200);
+      expect(single.json().message).toMatchObject(message);
     }
   });
 
@@ -276,33 +318,67 @@ describe("chat http and websocket", () => {
     expect(models.json()).toEqual({ models: ["gpt-test"], unrestricted: false });
   });
 
-  it("returns persisted running time and marks only the busy bot", async () => {
+  it("adds an approval headline and risk category without promoting env values", async () => {
     const { app, ctx, alice } = await boot({ VB_MODEL_BASE_URL: "http://127.0.0.1:9/v1" }, { host: "127.0.0.1", port: 9, token: "t" });
     const headers = { cookie: cookie(alice.token), "x-vb-csrf": alice.csrf, "content-type": "application/json" };
     const created = await app.inject({ method: "POST", url: "/api/bots", headers, payload: { name: "Ada", model: "gpt-test" } });
-    const idle = await app.inject({ method: "POST", url: "/api/bots", headers, payload: { name: "Bea", model: "gpt-test" } });
-    const botId = created.json().bot.id as string;
+    expect(created.statusCode).toBe(201);
+    ctx.db.$client.prepare("insert into tasks (id, bot_id, state, trigger) values ('waiting-task', ?, 'waiting_approval', 'user')").run(created.json().bot.id);
+    const args = { cmd: "true", cwd: "/tmp", env: { TOKEN: "fake-env-token" } };
+    ctx.db.$client.prepare("insert into approvals (id, task_id, tool, summary, args_json, state) values ('approval-1', 'waiting-task', 'shell_exec', 'shell', ?, 'pending')")
+      .run(JSON.stringify(args));
+    const listed = await app.inject({ url: "/api/approvals", headers });
+    expect(listed.statusCode).toBe(200);
+    expect(listed.json().approvals).toMatchObject([{ args, category: "shell", headline: { action: "执行命令", target: "true（在 /tmp）" } }]);
+    expect(JSON.stringify(listed.json().approvals[0].headline)).not.toContain("fake-env-token");
+  });
+
+  it("returns persisted running time and prioritizes current activity for each owned bot", async () => {
+    const { app, ctx, alice, bob } = await boot({ VB_DEFAULT_MAX_BOTS: "12", VB_MODEL_BASE_URL: "http://127.0.0.1:9/v1" }, { host: "127.0.0.1", port: 9, token: "t" });
+    const headers = { cookie: cookie(alice.token), "x-vb-csrf": alice.csrf, "content-type": "application/json" };
     const now = new Date().toISOString();
-    ctx.db.$client.prepare("insert into conversations (id, bot_id, title, created_at, updated_at) values (?, ?, ?, ?, ?)").run("conv-busy", botId, "Ada", now, now);
-    ctx.db.$client.prepare(
-      "insert into tasks (id, bot_id, conversation_id, state, trigger, step_count, usage_json, started_at) values (?, ?, ?, 'running', 'user', 1, ?, ?)",
-    ).run("task-busy", botId, "conv-busy", JSON.stringify({ activeMs: 133000 }), now);
+    const addTask = ctx.db.$client.prepare("insert into tasks (id, bot_id, conversation_id, state, trigger, step_count, usage_json, started_at) values (?, ?, ?, ?, 'user', 1, ?, ?)");
+    const addStep = ctx.db.$client.prepare("insert into task_steps (id, task_id, seq, kind, request_json, status, started_at) values (?, ?, ?, 'tool', ?, ?, ?)");
+    const states = ["waiting_approval", "waiting_input", "waiting_takeover", "queued", "running", "idle"] as const;
+    for (const state of states) {
+      const created = await app.inject({ method: "POST", url: "/api/bots", headers, payload: { name: state, model: "gpt-test" } });
+      expect(created.statusCode).toBe(201);
+      if (state === "idle") continue;
+      const botId = created.json().bot.id as string;
+      const convId = `conv-${state}`;
+      ctx.db.$client.prepare("insert into conversations (id, bot_id, title, created_at, updated_at) values (?, ?, ?, ?, ?)").run(convId, botId, state, now, now);
+      const usage = JSON.stringify({ activeMs: 133000 });
+      addTask.run(`task-${state}`, botId, convId, state, usage, now);
+      for (const lower of ({ waiting_approval: ["waiting_input", "running"], waiting_input: ["waiting_takeover"], waiting_takeover: ["running"], running: ["queued", "running"], queued: [] })[state]) {
+        addTask.run(`old-${state}-${lower}`, botId, convId, lower, usage, now);
+      }
+    }
+    addStep.run("step-old-task", "old-running-running", 99, '{"name":"fs_read"}', "running", now);
+    addStep.run("step-old", "task-running", 1, '{"name":"fs_read"}', "running", now);
+    addStep.run("step-current", "task-running", 2, '{"name":"shell_exec","args":{"cmd":"private command"}}', "running", now);
+    addStep.run("step-finished", "task-running", 3, '{"name":"fs_read"}', "succeeded", now);
     const tasks = await app.inject({
       method: "GET",
-      url: "/api/conversations/conv-busy/tasks",
+      url: "/api/conversations/conv-running/tasks",
       headers: { cookie: cookie(alice.token) },
     });
     expect(tasks.statusCode).toBe(200);
     expect(tasks.json().tasks[0].elapsedMs).toBe(133000);
-    const listed = await app.inject({ method: "GET", url: "/api/bots", headers: { cookie: cookie(alice.token) } });
-    const bots = listed.json().bots as Array<{ id: string; busy?: boolean }>;
-    expect(bots.find((bot) => bot.id === botId)?.busy).toBe(true);
-    expect(bots.find((bot) => bot.id === idle.json().bot.id)?.busy).toBe(false);
-    const hidden = await app.inject({ method: "GET", url: "/api/me", headers: { cookie: cookie(alice.token) } });
-    expect(hidden.json().showProcess).toBe(false);
+    const list = async (token = alice.token) => (await app.inject({ method: "GET", url: "/api/bots", headers: { cookie: cookie(token) } })).json().bots as Array<{ name: string; activity: unknown }>;
+    const bots = await list();
+    for (const state of states) {
+      const bot = bots.find((item) => item.name === state);
+      expect(bot?.activity).toEqual(state === "idle" ? null : { state });
+      expect(bot).not.toHaveProperty("busy");
+    }
+    expect((await list(bob.token)).some((bot) => bot.name === "running")).toBe(false);
     ctx.db.$client.prepare("update users set show_process=1 where id=?").run("user-a");
-    const shown = await app.inject({ method: "GET", url: "/api/me", headers: { cookie: cookie(alice.token) } });
-    expect(shown.json().showProcess).toBe(true);
+    const activity = async () => (await list()).find((bot) => bot.name === "running")?.activity;
+    expect(await activity()).toEqual({ state: "running", label: "正在执行命令" });
+    addStep.run("step-unknown-tool", "task-running", 4, '{"name":"unknown_tool"}', "running", now);
+    expect(await activity()).toEqual({ state: "running" });
+    ctx.db.$client.prepare("update tasks set state='succeeded'").run();
+    expect(await activity()).toBeNull();
   });
   it("returns 409 when deleting the primary bot and deletes a later bot", async () => {
     const { app, alice } = await boot({ VB_MODEL_BASE_URL: "http://127.0.0.1:9/v1" }, { host: "127.0.0.1", port: 9, token: "t" });
