@@ -174,12 +174,14 @@ describe("schema migration", () => {
       "error",
       "created_at",
       "updated_at",
+      "to_user_id",
     ]);
     expect(columnNames(db, "tasks")).toContain("bot_message_id");
     const dispatchIndex = db.$client
       .prepare("select name from sqlite_master where type = 'index' and tbl_name = 'bot_messages'")
       .all() as Array<{ name: string }>;
     expect(dispatchIndex.map((row) => row.name)).toContain("bot_messages_to_state_created");
+    expect(dispatchIndex.map((row) => row.name)).toContain("bot_messages_to_user");
     const viateColumns = db.$client
       .prepare(
         `select m.name as tbl, p.name as col

@@ -65,6 +65,7 @@ import { skillHttpMachine, skillPrompt, skillTools } from "./skill-tools.js";
 import { machineTools } from "./tools.js";
 import { createSendFileTool } from "./file-send-tool.js";
 import { attachBotMessageCards, createSendToBotTool, openBotMessageText, recordTerminalReply, replyConversationId, type TerminalReply } from "./bot-messaging.js";
+import { peerOwnerName } from "./bot-peer-policy.js";
 import { deliveryProblem, earliestQueued, findBotMessage, markBotMessage, queuedRecipientIds, taskHop, type BotMessageRow } from "../db/bot-messages.js";
 import { assistantText, loadTranscript, loadTranscriptEntries, messageView, processMessageViews, stepView, storedContent, taskView, withoutImages } from "./view.js";
 import { INTERRUPTED_TOOL, UNCONFIRMED_TOOL } from "./tool-summary.js";
@@ -1847,13 +1848,15 @@ export function createChatService(deps: ChatServiceDeps) {
   }
 
   function openBotMessage(message: BotMessageRow): { task: QueuedTask; messageId: string } {
-    const scope = userScope(message.userId);
-    const target = botRepository(deps.db).findById(scope, message.toBotId);
-    const source = botRepository(deps.db).findById(scope, message.fromBotId);
+    const fromScope = userScope(message.userId);
+    const toScope = userScope(message.toUserId);
+    const target = botRepository(deps.db).findById(toScope, message.toBotId);
+    const source = botRepository(deps.db).findById(fromScope, message.fromBotId);
     if (!target || !source) throw new ChatError("找不到 bot", 404);
-    const conversation = conversationFor(scope, target, message);
-    const opened = openBotMessageText(deps.db, message, source.name);
-    const task = chat.insertTask(scope, {
+    const conversation = conversationFor(toScope, target, message);
+    const owner = message.userId === message.toUserId ? undefined : peerOwnerName(deps.db, message.userId);
+    const opened = openBotMessageText(deps.db, message, source.name, owner);
+    const task = chat.insertTask(toScope, {
       id: ulid(),
       botId: target.id,
       conversationId: conversation.id,
@@ -1861,20 +1864,20 @@ export function createChatService(deps: ChatServiceDeps) {
       botMessageId: message.id,
     });
     if (!task) throw new ChatError("找不到 bot", 404);
-    const row = chat.insertMessage(scope, {
+    const row = chat.insertMessage(toScope, {
       id: ulid(), conversationId: conversation.id, role: "user", taskId: task.id,
       contentJson: storedContent(userMessage(opened.modelText, now()), opened.text, [], { kind: opened.kind, noticeId: message.id }),
     });
     if (!row) throw new ChatError("找不到对话", 404);
-    chat.touchConversation(scope, conversation.id);
+    chat.touchConversation(toScope, conversation.id);
     markBotMessage(deps.db, message.id, { state: "dispatched", taskId: task.id, error: null, updatedAt: now().toISOString() });
-    return { task: { id: task.id, botId: target.id, userId: message.userId, conversationId: conversation.id }, messageId: row.id };
+    return { task: { id: task.id, botId: target.id, userId: message.toUserId, conversationId: conversation.id }, messageId: row.id };
   }
 
   function conversationFor(scope: UserScope, bot: BotRecord, message: BotMessageRow): ConversationRecord {
     if (message.replyToId) {
       const request = findBotMessage(deps.db, message.replyToId);
-      const existing = request ? replyConversationId(deps.db, message.userId, request, bot.id) : undefined;
+      const existing = request ? replyConversationId(deps.db, scope.userId, request, bot.id) : undefined;
       if (existing) {
         const found = chat.findConversation(scope, existing);
         if (found) return found;
@@ -1887,7 +1890,7 @@ export function createChatService(deps: ChatServiceDeps) {
     const result = storeTerminal(deps.db, scope, taskId, state, error, now(), patch);
     if (!result) return undefined;
     const { task, reply } = result;
-    if (reply?.messageId && reply.conversationId) publishMessage(reply.conversationId, reply.messageId, scope);
+    if (reply?.messageId && reply.conversationId) publishMessage(reply.conversationId, reply.messageId, userScope(reply.toUserId));
     if (reply && !reply.shown) scheduleBotDispatch(reply.toBotId);
     scheduleBotDispatch(task.botId);
     return task;

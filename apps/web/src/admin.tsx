@@ -625,6 +625,7 @@ export function AdminSettings() {
       modelRate: { userPerMin: number; botPerMin: number };
       fsConfine: boolean;
       fsConfineConfig?: { enabled: boolean; allow: string[]; deny: string[] };
+      crossUserBotMessaging?: boolean;
     }>("/api/admin/settings"),
   });
   const [prompt, setPrompt] = useState("");
@@ -633,6 +634,8 @@ export function AdminSettings() {
   const [confineDraft, setConfineDraft] = useState<boolean | null>(null);
   const confineClient = useQueryClient();
   const confineOn = confineDraft ?? settings.data?.fsConfine ?? true;
+  const [crossDraft, setCrossDraft] = useState<boolean | null>(null);
+  const crossOn = crossDraft ?? settings.data?.crossUserBotMessaging ?? false;
   const [allowText, setAllowText] = useState<string | null>(null);
   const [denyText, setDenyText] = useState<string | null>(null);
   const [listError, setListError] = useState("");
@@ -666,6 +669,13 @@ export function AdminSettings() {
     onError: (error: Error) => {
       setListSaved("");
       setListError(error.message);
+    },
+  });
+  const saveCross = useMutation({
+    mutationFn: (enabled: boolean) => api("/api/admin/bot-cross-user", { method: "PUT", body: JSON.stringify({ enabled }) }),
+    onSuccess: async () => {
+      setCrossDraft(null);
+      await confineClient.invalidateQueries({ queryKey: ["admin-settings"] });
     },
   });
   const update = useMutation({
@@ -760,6 +770,23 @@ export function AdminSettings() {
           </div>
         </div>
       ) : null}
+      </section>
+      <section className="grid gap-3 rounded-xl border border-line bg-surface p-4">
+        <h2 className="text-sm font-medium">Bot 通信</h2>
+        <label className="flex items-start gap-2 text-sm">
+          <input
+            data-testid="cross-user-bot-messaging"
+            className="mt-1"
+            type="checkbox"
+            checked={crossOn}
+            onChange={(event) => {
+              const enabled = event.target.checked;
+              setCrossDraft(enabled);
+              saveCross.mutate(enabled);
+            }}
+          />
+          <span className="min-w-0">允许同部署跨用户 bot 通信。默认关闭。关闭时 bot 只能给同一用户的其他 bot 发消息，也不会暴露其他同事的 bot。开启后，同一部署内活跃用户的 bot 可以互相发消息。</span>
+        </label>
       </section>
       <section className="grid gap-3 rounded-xl border border-line bg-surface p-4">
         <h2 className="text-sm font-medium">平台提示词</h2>

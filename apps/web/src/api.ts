@@ -105,7 +105,7 @@ export interface ChatMessage {
   toolName?: string;
   isError?: boolean;
   toolSummary?: ToolSummary;
-  notice?: { kind: string; noticeId: string; peerBotId?: string; peerName?: string; peerConversationId?: string; shown?: boolean };
+  notice?: { kind: string; noticeId: string; peerBotId?: string; peerName?: string; peerConversationId?: string; peerOwnerName?: string; crossUser?: boolean; shown?: boolean };
 }
 
 export interface Task {

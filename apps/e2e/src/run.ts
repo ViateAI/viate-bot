@@ -322,6 +322,7 @@ export async function runSuite(): Promise<void> {
     });
     if (local) await sendUpload(page, userApi, baseURL, botId);
     if (local) await botExchange(page, userApi, baseURL, botId, userCsrf, model);
+    if (local) await crossUserExchange(page, adminPage, userApi, adminApi, baseURL, botId, adminCsrf, model);
     await json(adminApi, `${baseURL}/api/admin/users/${me.id}/quota`, {
       method: "PATCH",
       headers: { "x-vb-csrf": adminCsrf },
@@ -431,6 +432,94 @@ async function botExchange(page: Page, api: HttpClient, baseURL: string, botId: 
   } finally {
     const removed = await api.fetch(`${baseURL}/api/bots/${workerId}`, { method: "DELETE", headers: { "x-vb-csrf": csrfToken } });
     if (!removed.ok()) throw new Error(`删除 e2e-worker 失败 ${removed.status()} ${await removed.text()}`);
+  }
+}
+
+async function crossUserExchange(page: Page, adminPage: Page, userApi: HttpClient, adminApi: HttpClient, baseURL: string, botId: string, adminCsrf: string, model: string): Promise<void> {
+  const before = await json<{ crossUserBotMessaging: boolean }>(adminApi, `${baseURL}/api/admin/settings`);
+  if (before.crossUserBotMessaging !== false) throw new Error("跨用户通信默认应关闭");
+  const adminMe = await json<{ id: string; name: string; provisioned: boolean }>(adminApi, `${baseURL}/api/me`);
+  if (!adminMe.provisioned) {
+    await json(adminApi, `${baseURL}/api/admin/users/provision`, {
+      method: "POST",
+      headers: { "x-vb-csrf": adminCsrf },
+      data: { userId: adminMe.id, templateId: "general", model },
+    });
+  }
+  const created = await json<{ bot: { id: string } }>(adminApi, `${baseURL}/api/bots`, {
+    method: "POST",
+    headers: { "x-vb-csrf": adminCsrf },
+    data: { name: "同事助手", model },
+  });
+  const colleagueId = created.bot.id;
+  try {
+    await adminPage.goto(`${baseURL}/admin/settings`);
+    const toggle = adminPage.getByTestId("cross-user-bot-messaging");
+    await toggle.waitFor();
+    if (await toggle.isChecked()) throw new Error("开关界面默认应关闭");
+    const section = adminPage.locator("section").filter({ has: adminPage.getByRole("heading", { name: "Bot 通信", exact: true }) });
+    for (const size of [{ width: 375, height: 800 }, { width: 768, height: 800 }, { width: 1280, height: 800 }, { width: 1920, height: 1080 }]) {
+      await adminPage.setViewportSize(size);
+      const overflow = await section.evaluate((element) => element.scrollWidth > element.clientWidth + 1);
+      if (overflow) throw new Error(`跨用户开关横向溢出 ${size.width}`);
+    }
+    await adminPage.setViewportSize({ width: 1440, height: 900 });
+
+    const colleagueBefore = await json<{ conversations: Array<{ id: string }> }>(adminApi, `${baseURL}/api/bots/${colleagueId}/conversations`);
+    const blocked = await say(page, botId, "e2e-cross-send 同事助手");
+    await waitState(userApi, baseURL, blocked.taskId, "succeeded");
+    const colleagueWhileClosed = await json<{ conversations: Array<{ id: string }> }>(adminApi, `${baseURL}/api/bots/${colleagueId}/conversations`);
+    if (colleagueWhileClosed.conversations.length !== colleagueBefore.conversations.length) throw new Error("开关关闭时不该把消息派给同事");
+    const blockedTask = await json<{ task: { conversationId: string } }>(userApi, `${baseURL}/api/tasks/${blocked.taskId}`);
+    const blockedMessages = await json<{ messages: Array<{ text: string }> }>(userApi, `${baseURL}/api/conversations/${blockedTask.task.conversationId}/messages`);
+    if (JSON.stringify(blockedMessages).includes(colleagueId)) throw new Error("开关关闭时暴露了同事的 bot id");
+    if (!JSON.stringify(blockedMessages).includes("e2e-cross-blocked")) {
+      throw new Error(`开关关闭时没有拒绝派活: ${JSON.stringify(blockedMessages).slice(-800)}`);
+    }
+
+    await toggle.check();
+    await waitFor(async () => {
+      const settings = await json<{ crossUserBotMessaging: boolean }>(adminApi, `${baseURL}/api/admin/settings`);
+      return settings.crossUserBotMessaging ? "ok" : "开关还没打开";
+    });
+    const sent = await say(page, botId, "e2e-cross-send 同事助手");
+    await waitState(userApi, baseURL, sent.taskId, "succeeded");
+    const sentTask = await json<{ task: { conversationId: string } }>(userApi, `${baseURL}/api/tasks/${sent.taskId}`);
+    await waitFor(async () => {
+      const messages = await json<{ messages: Array<{ role: string; text: string }> }>(userApi, `${baseURL}/api/conversations/${sentTask.task.conversationId}/messages`);
+      return messages.messages.some((message) => message.role === "assistant" && message.text.includes("e2e-cross-continued")) ? "ok" : "跨用户回复还没让发送方继续";
+    });
+    const reply = page.getByTestId("bot-reply").filter({ hasText: `来自${adminMe.name}的同事助手的回复` });
+    await reply.waitFor({ timeout: TASK_TIMEOUT_MS });
+    if (await reply.getByTestId("bot-message-jump").count()) throw new Error("跨用户卡片不应跳进对方对话");
+    await checkCardLayout(page, reply);
+    for (const size of [{ width: 768, height: 800 }, { width: 1920, height: 1080 }]) {
+      await page.setViewportSize(size);
+      await reply.scrollIntoViewIfNeeded();
+      const overflow = await reply.evaluate((element) => {
+        const root = document.documentElement;
+        return root.scrollWidth > root.clientWidth + 1 || element.scrollWidth > element.clientWidth + 1;
+      });
+      if (overflow) throw new Error(`跨用户卡片横向溢出 ${size.width}`);
+    }
+    const listed = await json<{ messages: Array<{ text: string; notice?: { crossUser?: boolean; peerBotId?: string; peerOwnerName?: string; peerConversationId?: string } }> }>(userApi, `${baseURL}/api/conversations/${sentTask.task.conversationId}/messages`);
+    const card = listed.messages.find((message) => message.notice?.peerOwnerName === adminMe.name && message.text.includes("e2e-cross-result"));
+    if (!card?.notice?.crossUser || card.notice.peerBotId || card.notice.peerConversationId) throw new Error("跨用户卡片元数据泄露了跳转目标");
+
+    const failed = await say(page, botId, "e2e-cross-fail 同事助手");
+    await waitState(userApi, baseURL, failed.taskId, "succeeded");
+    const failedTask = await json<{ task: { conversationId: string } }>(userApi, `${baseURL}/api/tasks/${failed.taskId}`);
+    await waitFor(async () => {
+      const messages = await json<{ messages: Array<{ text: string }> }>(userApi, `${baseURL}/api/conversations/${failedTask.task.conversationId}/messages`);
+      const body = JSON.stringify(messages);
+      if (body.includes("LEAK-internal-opt-secret")) return "任务failed: 失败原因泄露给了发送方";
+      return body.includes("对方任务执行失败") ? "ok" : "失败脱敏回复还没回到发送方";
+    });
+    await page.setViewportSize({ width: 1440, height: 900 });
+  } finally {
+    await json(adminApi, `${baseURL}/api/admin/bot-cross-user`, { method: "PUT", headers: { "x-vb-csrf": adminCsrf }, data: { enabled: false } }).catch(() => undefined);
+    const removed = await adminApi.fetch(`${baseURL}/api/bots/${colleagueId}`, { method: "DELETE", headers: { "x-vb-csrf": adminCsrf } });
+    if (!removed.ok()) throw new Error(`删除同事助手失败 ${removed.status()} ${await removed.text()}`);
   }
 }
 

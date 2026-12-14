@@ -39,6 +39,11 @@ export function startFakeModel(port: number): Promise<import("node:http").Server
     req.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
     req.on("end", () => {
       const body = Buffer.concat(chunks).toString("utf8");
+      if (lastUser(body).includes("【bot 消息") && lastUser(body).includes("e2e-cross-boom")) {
+        res.writeHead(400, { "content-type": "text/plain" });
+        res.end("LEAK-internal-opt-secret");
+        return;
+      }
       res.writeHead(200, { "content-type": "text/event-stream" });
       res.end(script(body));
     });
@@ -164,6 +169,16 @@ function script(body: string): string {
   const text = lastUser(body);
   const recent = JSON.stringify(messagesSinceUser(body));
   const tools = toolCount(recent);
+  if (text.includes("e2e-cross-send") || text.includes("e2e-cross-fail")) {
+    if (tools === 0) {
+      const name = /e2e-cross-(?:send|fail)\s+(\S+)/.exec(text)?.[1] ?? "";
+      const payload = text.includes("e2e-cross-fail") ? "请故意失败 e2e-cross-boom" : "请给出结论 e2e-cross-work";
+      return toolSse("send_to_bot", { bot: name, text: payload });
+    }
+    return toolText(body).includes("已发给") ? textSse("已派出跨用户") : textSse("e2e-cross-blocked");
+  }
+  if (text.includes("e2e-cross-result")) return textSse("e2e-cross-continued");
+  if (text.includes("e2e-cross-work")) return textSse("e2e-cross-result");
   if (text.includes("e2e-bot-send")) {
     if (tools === 0) {
       const name = /e2e-bot-send\s+(\S+)/.exec(text)?.[1] ?? "";

@@ -913,18 +913,21 @@ function messageText(message: ChatMessage): string {
 function BotExchangeCard({ message, text }: { message: ChatMessage; text: string }) {
   const reply = message.notice?.kind === "bot_reply";
   const name = message.notice?.peerName ?? "另一个 bot";
-  const title = reply ? `来自${name}的回复` : `来自${name}的 bot 消息`;
+  const owner = message.notice?.peerOwnerName;
+  const cross = message.notice?.crossUser === true || Boolean(owner);
+  const who = cross ? `${owner ?? "同事"}的${name}` : name;
+  const title = reply ? `来自${who}的回复` : `来自${who}的 bot 消息`;
   const testId = reply ? "bot-reply" : "bot-message";
   const body = (
     <>
-      <p className="mb-1 text-xs font-medium">{title}</p>
+      <p className="mb-1 break-words text-xs font-medium">{title}</p>
       {message.notice?.shown ? (
         <p data-testid="bot-reply-held" className="mb-1 text-xs">未自动继续处理</p>
       ) : null}
       <p className="whitespace-pre-wrap break-words">{text}</p>
     </>
   );
-  const peer = message.notice?.peerBotId;
+  const peer = cross ? undefined : message.notice?.peerBotId;
   const conversationId = message.notice?.peerConversationId;
   return (
     <li data-testid={testId} className="notice-card bot-exchange justify-self-start">

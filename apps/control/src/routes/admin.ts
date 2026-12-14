@@ -22,6 +22,7 @@ import {
 } from "../admin/service.js";
 import { auditRepository } from "../db/audit.js";
 import { ConfinePathError, settingsRepository } from "../db/settings.js";
+import { crossUserBotMessagingEnabled, setCrossUserBotMessaging } from "../agent/bot-peer-policy.js";
 import { assertModelLimit, ModelLimitRejected, readModelLimits, saveModelLimit } from "../model-limits.js";
 import { ModelRateRejected, readModelRate, saveModelRate } from "../model-rate.js";
 import { readGlobalTaskTokenBudget, saveGlobalTaskTokenBudget, TaskBudgetRejected } from "../task-budget.js";
@@ -246,7 +247,18 @@ export function registerAdminRoutes(app: FastifyInstance, deps: ProvisionDeps & 
       }),
       fsConfine: settings.fsConfine(),
       fsConfineConfig: settings.fsConfineConfig(),
+      crossUserBotMessaging: crossUserBotMessagingEnabled(deps.db),
     };
+  });
+
+  app.put("/api/admin/bot-cross-user", async (request, reply) => {
+    const scope = actor(request);
+    if (!scope) return reply.code(404).send({ error: "找不到" });
+    const enabled = record(request.body).enabled;
+    if (typeof enabled !== "boolean") return reply.code(400).send({ error: "enabled 必须是布尔值" });
+    setCrossUserBotMessaging(deps.db, enabled);
+    auditRepository(deps.db).write(scope, "bot.cross_user", "settings", { enabled });
+    return { crossUserBotMessaging: enabled };
   });
 
   app.put("/api/admin/fs-confine", async (request, reply) => {

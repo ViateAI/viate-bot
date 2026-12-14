@@ -205,6 +205,9 @@ export const botMessages = sqliteTable(
     userId: text("user_id")
       .notNull()
       .references(() => users.id),
+    toUserId: text("to_user_id")
+      .notNull()
+      .references(() => users.id),
     fromBotId: text("from_bot_id")
       .notNull()
       .references(() => bots.id),
@@ -221,7 +224,10 @@ export const botMessages = sqliteTable(
     createdAt: text("created_at").notNull(),
     updatedAt: text("updated_at").notNull(),
   },
-  (table) => [index("bot_messages_to_state_created").on(table.toBotId, table.state, table.createdAt)],
+  (table) => [
+    index("bot_messages_to_state_created").on(table.toBotId, table.state, table.createdAt),
+    index("bot_messages_to_user").on(table.toUserId, table.id),
+  ],
 );
 
 export const taskSteps = sqliteTable("task_steps", {
