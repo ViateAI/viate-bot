@@ -92,4 +92,26 @@ describe("bot message cards", () => {
     expect(page).toContain("&lt;em&gt;示例&lt;/em&gt;");
     expect(page).not.toContain("<em>示例</em>");
   });
+
+  it("separates a tool result label, name, and failure without rewriting the body", async () => {
+    const name = `browser_snapshot_${"n".repeat(48)}`;
+    const raw = `ok\n${"x".repeat(180)}`;
+    const page = await html([
+      {
+        id: "tool-1",
+        role: "toolResult",
+        text: raw,
+        taskId: null,
+        createdAt: "2020-01-01T00:00:00.000Z",
+        toolName: name,
+        isError: true,
+      },
+    ]);
+    expect(page).toContain(">工具结果<");
+    expect(page).toContain(`>${name}<`);
+    expect(page).toContain(">失败<");
+    expect(page).toContain(raw);
+    expect(page).not.toContain("工具结果 ·");
+    expect(page).not.toContain("· 失败");
+  });
 });

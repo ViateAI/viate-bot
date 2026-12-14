@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { createRootRoute, createRoute, Link, Outlet, useRouterState } from "@tanstack/react-router";
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { useContext, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { AdminApps } from "./admin-apps.js";
 import { AdminReviews } from "./admin-reviews.js";
 import { AdminLayout, AdminMachines, AdminNav, AdminSettings, AdminTemplates, AdminUsers } from "./admin.js";
@@ -14,8 +14,21 @@ import { ChatPage } from "./chat.js";
 import { initials } from "./presence.js";
 import { useTheme } from "./theme.js";
 import { workPageFrame } from "./work-layout.js";
+import { trapTabKey } from "./focus-trap.js";
+import { ShellUI } from "./shell-ui.js";
 
-const ShellUI = createContext<{ openDrawer: () => void }>({ openDrawer: () => {} });
+function useMobileDrawer(): boolean {
+  return useSyncExternalStore(
+    (onChange) => {
+      if (typeof window === "undefined" || typeof window.matchMedia !== "function") return () => {};
+      const media = window.matchMedia("(max-width: 799px)");
+      media.addEventListener("change", onChange);
+      return () => media.removeEventListener("change", onChange);
+    },
+    () => typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(max-width: 799px)").matches,
+    () => false,
+  );
+}
 
 const rootRoute = createRootRoute({
   component: Shell,
@@ -29,7 +42,7 @@ const indexRoute = createRoute({
     return (
       <div className="grid min-h-0 flex-1 place-items-center px-6 text-center text-sm text-muted">
         <div className="grid gap-3">
-          <p>从左侧选择一个 bot</p>
+          <p>选择一个 bot 开始对话</p>
           <button type="button" className="home-open ui-btn-ghost mx-auto" onClick={openDrawer}>
             打开伙伴
           </button>
@@ -148,6 +161,8 @@ function Shell() {
   const [drawer, setDrawer] = useState(false);
   const drawerCloseRef = useRef<HTMLButtonElement>(null);
   const drawerTriggerRef = useRef<HTMLElement | null>(null);
+  const drawerRef = useRef<HTMLDivElement>(null);
+  const mobile = useMobileDrawer();
   const me = useQuery({
     queryKey: ["me"],
     retry: false,
@@ -177,7 +192,13 @@ function Shell() {
     if (!drawer) return;
     drawerCloseRef.current?.focus();
     const onKey = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") closeDrawer();
+      if (event.key === "Escape") {
+        closeDrawer();
+        return;
+      }
+      const root = drawerRef.current;
+      if (!root || typeof window.matchMedia !== "function" || !window.matchMedia("(max-width: 799px)").matches) return;
+      trapTabKey(event, root);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -208,12 +229,19 @@ function Shell() {
         />
         {showRoster ? (
           <div
+            ref={drawerRef}
             className={`drawer-col ${drawer ? "is-open" : ""}`}
+            role={mobile && drawer ? "dialog" : undefined}
+            aria-modal={mobile && drawer ? true : undefined}
+            aria-label={mobile && drawer ? "伙伴" : undefined}
+            aria-hidden={mobile && !drawer ? true : undefined}
+            inert={mobile && !drawer ? true : undefined}
             onClick={(event) => {
-              if (drawer && (event.target as HTMLElement).closest("a")) setDrawer(false);
+              if (drawer && (event.target as HTMLElement).closest("a")) closeDrawer();
             }}
           >
             <div className="drawer-close-bar">
+              <span className="drawer-title">伙伴</span>
               <button ref={drawerCloseRef} type="button" className="ui-btn-ghost" onClick={closeDrawer}>
                 关闭
               </button>
@@ -225,12 +253,19 @@ function Shell() {
         ) : null}
         {showAdminNav ? (
           <div
+            ref={drawerRef}
             className={`drawer-col ${drawer ? "is-open" : ""}`}
+            role={mobile && drawer ? "dialog" : undefined}
+            aria-modal={mobile && drawer ? true : undefined}
+            aria-label={mobile && drawer ? "栏目" : undefined}
+            aria-hidden={mobile && !drawer ? true : undefined}
+            inert={mobile && !drawer ? true : undefined}
             onClick={(event) => {
-              if (drawer && (event.target as HTMLElement).closest("a")) setDrawer(false);
+              if (drawer && (event.target as HTMLElement).closest("a")) closeDrawer();
             }}
           >
             <div className="drawer-close-bar">
+              <span className="drawer-title">栏目</span>
               <button ref={drawerCloseRef} type="button" className="ui-btn-ghost" onClick={closeDrawer}>
                 关闭
               </button>

@@ -29,6 +29,12 @@ function preview(bot: Bot): string {
   return line.length > 36 ? `${line.slice(0, 36)}…` : line;
 }
 
+export function botMatches(bot: Pick<Bot, "name" | "model" | "bio" | "instructions">, query: string): boolean {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return [bot.name, bot.model, bot.bio, bot.instructions].some((part) => part.toLowerCase().includes(needle));
+}
+
 const field = "ui-field";
 const activityText = {
   waiting_approval: "等你批准",
@@ -91,9 +97,7 @@ export function BotSidebar({ activeId }: { activeId?: string | undefined }) {
   const canCreateBot = me.data?.provisioned === true && me.data.allowNewBot !== false;
 
   const listed = (bots.data?.bots ?? []).filter((bot) => {
-    const needle = query.trim().toLowerCase();
-    if (!needle) return true;
-    return bot.name.toLowerCase().includes(needle) || bot.model.toLowerCase().includes(needle);
+    return botMatches(bot, query);
   });
 
   return (
@@ -107,7 +111,18 @@ export function BotSidebar({ activeId }: { activeId?: string | undefined }) {
             placeholder="搜索"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key !== "Escape" || query.length === 0) return;
+              event.preventDefault();
+              event.stopPropagation();
+              setQuery("");
+            }}
           />
+          {query ? (
+            <button type="button" className="grid size-6 shrink-0 place-items-center text-muted" aria-label="清除搜索" onClick={() => setQuery("")}>
+              <ClearIcon />
+            </button>
+          ) : null}
         </label>
         {canCreateBot ? (
           <button
@@ -142,7 +157,7 @@ export function BotSidebar({ activeId }: { activeId?: string | undefined }) {
           </p>
         )
       ) : (
-        <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
+        <div className="min-h-0 min-w-0 flex-1 overflow-y-auto px-2 pb-3">
           {creating && canCreateBot ? (
             <form className="grid gap-3 rounded-2xl bg-elevated p-3 ring-1 ring-line" onSubmit={onSubmit}>
               <div className="flex items-center justify-between">
@@ -192,25 +207,32 @@ export function BotSidebar({ activeId }: { activeId?: string | undefined }) {
               {bots.isPending ? <p className="px-2 py-3 text-sm text-muted">正在加载…</p> : null}
               {bots.isError ? <p role="alert" className="px-2 py-3 text-sm text-danger">{bots.error.message}</p> : null}
               {bots.data && listed.length === 0 ? (
-                <p className="px-2 py-6 text-sm text-muted">{query.trim() ? "没有匹配的 bot" : canCreateBot ? "还没有 bot。点右上角加号创建一个。" : "还没有 bot。"}</p>
+                <div className="px-2 py-6 text-sm text-muted">
+                  <p>{query.trim() ? "没有匹配的 bot" : canCreateBot ? "还没有 bot。点右上角加号创建一个。" : "还没有 bot。"}</p>
+                  {query.trim() ? (
+                    <button type="button" className="ui-btn-ghost mt-3" onClick={() => setQuery("")}>
+                      清除搜索
+                    </button>
+                  ) : null}
+                </div>
               ) : null}
-              <ul className="grid gap-1">
+              <ul className="grid min-w-0 gap-1">
                 {listed.map((bot) => {
                   const selected = bot.id === activeId;
                   const activity = bot.activity;
                   const presence = presenceFromTask(activity?.state);
                   return (
-                    <li key={bot.id}>
+                    <li key={bot.id} className="min-w-0">
                       <Link
                         to="/b/$botId"
                         params={{ botId: bot.id }}
                         aria-current={selected ? "page" : undefined}
-                        className={`bot-row flex items-center gap-2.5 rounded-xl py-1.5 pr-2 pl-3.5 ${selected ? "is-selected bg-active" : "hover:bg-hover"}`}
+                        className={`bot-row flex min-w-0 items-center gap-2.5 rounded-xl py-1.5 pr-2 pl-3.5 ${selected ? "is-selected bg-active" : "hover:bg-hover"}`}
                       >
                         <BotMark name={bot.name} avatarUrl={botAvatarUrl(bot.id, bot.avatar, bot.updatedAt)} presence={presence} className="size-10 text-xs" />
-                        <span className="min-w-0">
+                        <span className="min-w-0 flex-1">
                           <span className="flex min-w-0 items-center gap-2">
-                            <span className="truncate text-[15px] font-medium text-fg">{bot.name}</span>
+                            <span className="min-w-0 flex-1 truncate text-[15px] font-medium text-fg">{bot.name}</span>
                             {bot.primary ? <span data-testid="primary-bot" className="shrink-0 rounded bg-active px-1.5 py-0.5 text-[11px] font-medium text-primary">主 bot</span> : null}
                             {activity ? <span data-testid="bot-busy" aria-label="进行中" className="size-1.5 shrink-0 rounded-full bg-primary motion-safe:animate-pulse" /> : null}
                           </span>
@@ -236,6 +258,14 @@ function SearchIcon() {
     <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden className="shrink-0 text-muted">
       <circle cx="7" cy="7" r="4.25" stroke="currentColor" strokeWidth="1.5" />
       <path d="M10.5 10.5 13.5 13.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function ClearIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden>
+      <path d="M3.5 3.5 10.5 10.5M10.5 3.5 3.5 10.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
     </svg>
   );
 }

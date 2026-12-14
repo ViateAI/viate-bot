@@ -49,19 +49,20 @@ export function sendBlocked(input: {
 }
 
 export function composerEnterSubmits(
-  event: { key: string; shiftKey?: boolean; composing?: boolean },
+  event: { key: string; shiftKey?: boolean; composing?: boolean; keyCode?: number },
   blocked: boolean,
 ): boolean {
-  if (blocked || event.key !== "Enter" || event.shiftKey || event.composing) return false;
+  if (blocked || event.key !== "Enter" || event.shiftKey || event.composing || event.keyCode === 229) return false;
   return true;
 }
 
-export function ComposerSend({ blocked, children }: { blocked: boolean; children: ReactNode }) {
+export function ComposerSend({ blocked, busy = false, children }: { blocked: boolean; busy?: boolean; children: ReactNode }) {
   return (
     <button
       data-testid="send-message"
-      aria-label="发送"
-      className="send-btn mb-0.5 disabled:opacity-30"
+      aria-label={busy ? "正在发送" : "发送"}
+      aria-busy={busy ? true : undefined}
+      className={`send-btn mb-0.5${busy ? " is-busy" : " disabled:opacity-30"}`}
       type="submit"
       disabled={blocked}
     >

@@ -23,10 +23,14 @@ describe("tool result card", () => {
     expect(html.slice(collapsed)).toMatch(/<details(?![^>]*\bopen\b)[^>]*data-testid="tool-raw"[^>]*><summary[^>]*>原始输出<\/summary><pre[^>]*>RAW TOOL OUTPUT<\/pre><\/details>/);
   });
 
-  it("keeps the legacy card and raw output when no summary is available", () => {
+  it("layers the fallback card and keeps the raw output visible when no summary is available", () => {
     const html = renderToStaticMarkup(<MessageItem message={{ ...message, isError: true }} botName="Ada" avatarUrl={undefined} presence="idle" />);
-    expect(html).toContain("工具结果 · shell_exec · 失败");
+    expect(html).toContain("工具结果");
+    expect(html).toContain("shell_exec");
+    expect(html).toContain("失败");
     expect(html).toContain("RAW TOOL OUTPUT");
     expect(html).not.toContain("tool-raw");
+    expect(html).not.toContain("工具结果 ·");
+    expect(html).toContain("is-error");
   });
 });

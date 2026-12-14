@@ -96,12 +96,19 @@ describe("attachment composer", () => {
     expect(composerEnterSubmits({ key: "Enter" }, failedGate)).toBe(false);
     expect(composerEnterSubmits({ key: "Enter", shiftKey: true }, cleared)).toBe(false);
     expect(composerEnterSubmits({ key: "Enter" }, cleared)).toBe(true);
+    expect(composerEnterSubmits({ key: "Enter", keyCode: 229 }, cleared)).toBe(false);
+    expect(composerEnterSubmits({ key: "Enter", composing: true }, cleared)).toBe(false);
 
     const button = renderToStaticMarkup(<ComposerSend blocked={inFlight || failedGate}>发送</ComposerSend>);
     expect(button).toContain('data-testid="send-message"');
     expect(hasDisabledAttr(button)).toBe(true);
     const open = renderToStaticMarkup(<ComposerSend blocked={cleared}>发送</ComposerSend>);
     expect(hasDisabledAttr(open)).toBe(false);
+    const busy = renderToStaticMarkup(<ComposerSend blocked busy>发送</ComposerSend>);
+    expect(busy).toContain('aria-label="正在发送"');
+    expect(busy).toContain('aria-busy="true"');
+    expect(busy).toContain("is-busy");
+    expect(hasDisabledAttr(busy)).toBe(true);
 
     let retries = 0;
     const row = renderToStaticMarkup(

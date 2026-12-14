@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { lazy, Suspense, useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent, type KeyboardEvent } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent, type KeyboardEvent } from "react";
 import { api, uploadAttachment, taskLabel, type Bot, type ChatMessage, type MemoryItem, type Step, type Task, type ToolSummary } from "./api.js";
 import { AttachmentCards, ComposerSend, PendingAttachments, composerEnterSubmits, reserveIncoming, sendBlocked, withoutSent, type LocalFile, type PendingItem } from "./attachments.js";
 import { showContinueButton } from "./task-limit.js";
@@ -10,7 +10,9 @@ import { ApprovalList, ApprovalRules } from "./approval.js";
 import { Computer } from "./computer.js";
 import { BotMark, presenceFromTask } from "./presence.js";
 import { botAvatarUrl } from "./avatar-url.js";
-import { transcriptNearBottom } from "./transcript.js";
+import { followScrollTop, jumpLatestLabel, pinFollow, reduceFollowArrival, reduceFollowScroll, type FollowState } from "./transcript.js";
+import { useOpenDrawer } from "./shell-ui.js";
+import { trapTabKey } from "./focus-trap.js";
 import { Routines } from "./routines.js";
 
 // The parser stays out of the first screen. Login and the bot list should not download it.
@@ -21,7 +23,11 @@ export function ChatPage({ botId, requestedConversationId }: { botId: string; re
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const scroller = useRef<HTMLDivElement>(null);
-  const stick = useRef(true);
+  const follow = useRef(pinFollow());
+  const [jump, setJump] = useState(pinFollow());
+  const ignoreScroll = useRef(false);
+  const seen = useRef(0);
+  const openDrawer = useOpenDrawer();
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const pendingRef = useRef<PendingItem[]>([]);
@@ -35,6 +41,7 @@ export function ChatPage({ botId, requestedConversationId }: { botId: string; re
   const [machine, setMachine] = useState<"starting" | "ready" | "idle">("idle");
   const [error, setError] = useState("");
   const [sheet, setSheet] = useState(false);
+  const sheetTriggerRef = useRef<HTMLElement | null>(null);
   const [screen, setScreen] = useState(false);
   const memories = useQuery({
     queryKey: ["memories", botId],
@@ -135,20 +142,48 @@ export function ChatPage({ botId, requestedConversationId }: { botId: string; re
   }, [botId, conversationId, queryClient]);
 
   const activityVisible = line !== null;
+  function publish(next: FollowState) {
+    follow.current = next;
+    setJump((current) => (current.following === next.following && current.unseen === next.unseen ? current : next));
+  }
+  function revealLatest() {
+    const node = scroller.current;
+    const top = node ? followScrollTop(follow.current, node) : undefined;
+    if (!node || top === undefined || Math.abs(node.scrollTop - top) <= 1) return;
+    ignoreScroll.current = true;
+    node.scrollTop = top;
+    requestAnimationFrame(() => {
+      ignoreScroll.current = false;
+    });
+  }
+  function pinLatest() {
+    publish(pinFollow());
+    revealLatest();
+  }
+  useLayoutEffect(() => {
+    publish(pinFollow());
+    seen.current = messages.data?.messages.length ?? 0;
+  }, [botId, conversationId]);
   useEffect(() => {
     const node = scroller.current;
     if (!node) return;
     const onScroll = () => {
-      stick.current = transcriptNearBottom(node.scrollTop, node.scrollHeight, node.clientHeight);
+      const programmatic = ignoreScroll.current;
+      ignoreScroll.current = false;
+      publish(reduceFollowScroll(follow.current, node, programmatic));
     };
     node.addEventListener("scroll", onScroll, { passive: true });
     return () => node.removeEventListener("scroll", onScroll);
-  }, [conversationId]);
+  }, [conversationId, screen]);
   useEffect(() => {
-    const node = scroller.current;
-    if (!node || !stick.current) return;
-    node.scrollTop = node.scrollHeight;
-  }, [messages.data, stream, secret, task?.error, error, activityVisible]);
+    const count = messages.data?.messages.length ?? 0;
+    const arrived = count - seen.current;
+    seen.current = count;
+    if (arrived > 0) publish(reduceFollowArrival(follow.current, arrived));
+  }, [messages.data?.messages.length, conversationId]);
+  useLayoutEffect(() => {
+    revealLatest();
+  }, [botId, conversationId, messages.data, stream, secret, task?.error, error, activityVisible, screen]);
 
   useEffect(() => {
     const node = inputRef.current;
@@ -220,6 +255,7 @@ export function ChatPage({ botId, requestedConversationId }: { botId: string; re
   function submitDraft() {
     if (composerGate()) return;
     const ready = pendingRef.current.filter((item) => !item.failed);
+    pinLatest();
     send.mutate({ text: draft, uploadIds: ready.map((item) => item.id) });
   }
 
@@ -323,7 +359,11 @@ export function ChatPage({ botId, requestedConversationId }: { botId: string; re
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
-    const pressed = { key: event.key, shiftKey: event.shiftKey, composing: event.nativeEvent.isComposing };
+    const pressed = {
+      key: event.key,
+      shiftKey: event.shiftKey,
+      composing: event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229,
+    };
     if (pressed.key !== "Enter" || pressed.shiftKey || pressed.composing) return;
     event.preventDefault();
     if (!composerEnterSubmits(pressed, composerGate())) return;
@@ -346,9 +386,12 @@ export function ChatPage({ botId, requestedConversationId }: { botId: string; re
     <div className="flex min-h-0 min-w-0 flex-1">
       <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-canvas">
         <header className="stage-bar">
-          <Link to="/" className="shrink-0 text-sm text-muted min-[800px]:hidden">
+          <Link to="/" className="stage-back inline-flex items-center shrink-0 text-sm text-muted min-[800px]:hidden">
             返回
           </Link>
+          <button type="button" data-testid="open-partners" className="partners-open ui-btn-ghost shrink-0 px-2 py-1 min-[800px]:hidden" onClick={openDrawer}>
+            伙伴
+          </button>
           <BotMark name={name} avatarUrl={avatar} presence={presence} className="size-8 text-xs" />
           <h1>{name}</h1>
           <p data-testid="task-status" className={pillClass}>{status}</p>
@@ -365,7 +408,10 @@ export function ChatPage({ botId, requestedConversationId }: { botId: string; re
           <button
             type="button"
             className="stage-more ui-btn-ghost shrink-0 px-2 py-1"
-            onClick={() => setSheet(true)}
+            onClick={() => {
+              if (document.activeElement instanceof HTMLElement) sheetTriggerRef.current = document.activeElement;
+              setSheet(true);
+            }}
           >
             资料
           </button>
@@ -376,6 +422,7 @@ export function ChatPage({ botId, requestedConversationId }: { botId: string; re
           </div>
         ) : (
         <>
+        <div className="thread-wrap">
         <div ref={scroller} data-testid="transcript" className="thread px-3 py-3 md:px-4">
           <ol data-testid="message-list" className="thread-inner grid gap-3">
             {items.map((message, index) => (
@@ -399,6 +446,12 @@ export function ChatPage({ botId, requestedConversationId }: { botId: string; re
             ) : null}
             {items.length === 0 && !stream && !line ? <li className="py-16 text-center text-sm text-muted">发一条消息，开始和 {name} 对话</li> : null}
           </ol>
+        </div>
+        {jump.following ? null : (
+          <button type="button" data-testid="jump-latest" className={`jump-latest${jump.unseen > 0 ? " has-unseen" : ""}`} onClick={pinLatest}>
+            {jumpLatestLabel(jump.unseen)}
+          </button>
+        )}
         </div>
         {secret && task ? (
           <div className="dock-slot">
@@ -440,7 +493,10 @@ export function ChatPage({ botId, requestedConversationId }: { botId: string; re
                 data-testid="continue-task"
                 className="ui-btn mt-2"
                 disabled={send.isPending}
-                onClick={() => send.mutate("继续")}
+                onClick={() => {
+                  pinLatest();
+                  send.mutate("继续");
+                }}
               >
                 继续
               </button>
@@ -454,8 +510,9 @@ export function ChatPage({ botId, requestedConversationId }: { botId: string; re
           onSubmit={onSubmit}
           onDragOver={(event) => event.preventDefault()}
           onDrop={onDrop}
+          aria-busy={send.isPending}
         >
-          <div className="composer">
+          <div className={`composer${send.isPending ? " is-sending" : ""}`}>
           <div className="composer-bar">
             <input
               ref={fileRef}
@@ -495,6 +552,7 @@ export function ChatPage({ botId, requestedConversationId }: { botId: string; re
               aria-label={`给 ${name} 发消息`}
               className="max-h-32 min-h-10 w-full min-w-0 flex-1 resize-none bg-transparent py-2 text-[15px] leading-6 text-fg outline-none placeholder:text-muted"
               value={draft}
+              readOnly={send.isPending}
               onChange={(event) => setDraft(event.target.value)}
               onKeyDown={onKeyDown}
               onPaste={onPaste}
@@ -516,6 +574,7 @@ export function ChatPage({ botId, requestedConversationId }: { botId: string; re
               </button>
             )}
             <ComposerSend
+              busy={send.isPending}
               blocked={sendBlocked({
                 sending: send.isPending,
                 uploading: uploading ? Math.max(uploadingCount.current, 1) : uploadingCount.current,
@@ -532,7 +591,10 @@ export function ChatPage({ botId, requestedConversationId }: { botId: string; re
         )}
       </section>
       {sheet ? (
-        <button type="button" className="fixed inset-0 z-20 bg-black/30 lg:hidden" aria-label="关闭资料" onClick={() => setSheet(false)} />
+        <button type="button" className="fixed inset-0 z-20 bg-black/30 lg:hidden" aria-label="关闭资料" onClick={() => {
+          setSheet(false);
+          sheetTriggerRef.current?.focus();
+        }} />
       ) : null}
       <ProfilePanel
         showProcess={tasks.data?.showProcess === true}
@@ -547,7 +609,10 @@ export function ChatPage({ botId, requestedConversationId }: { botId: string; re
         onDelete={() => removeBot.mutate()}
         machine={machine}
         sheet={sheet}
-        onClose={() => setSheet(false)}
+        onClose={() => {
+          setSheet(false);
+          sheetTriggerRef.current?.focus();
+        }}
         screen={screen}
         onToggleScreen={() => {
           setScreen((open) => {
@@ -613,20 +678,31 @@ function ProfilePanel({
   showProcess: boolean;
 }) {
   const closeRef = useRef<HTMLButtonElement>(null);
+  const panelRef = useRef<HTMLElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const [tab, setTab] = useState<"activity" | "library">("activity");
   useEffect(() => {
     if (!sheet) return;
-    closeRef.current?.focus();
+    const modal = typeof window.matchMedia === "function" && window.matchMedia("(max-width: 1023px)").matches;
+    if (modal) closeRef.current?.focus();
     const onKey = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape") {
+        onCloseRef.current();
+        return;
+      }
+      const root = panelRef.current;
+      if (!root || typeof window.matchMedia !== "function" || !window.matchMedia("(max-width: 1023px)").matches) return;
+      trapTabKey(event, root);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose, sheet]);
+  }, [sheet]);
 
   return (
     <aside
-      className={`${sheet ? "fixed inset-y-0 right-0 z-30 flex w-[min(100%,24rem)] shadow-2xl" : "hidden"} min-h-0 flex-col border-l border-line bg-canvas lg:static lg:flex lg:w-[320px] lg:shrink-0 lg:shadow-none`}
+      ref={panelRef}
+      className={`${sheet ? "sheet-panel fixed inset-y-0 right-0 z-30 flex w-[min(100%,24rem)]" : "hidden"} min-h-0 flex-col border-l border-line bg-canvas lg:static lg:flex lg:w-[320px] lg:shrink-0 lg:shadow-none`}
     >
       <div className="flex justify-end px-3 pt-3 lg:hidden">
         <button
@@ -761,24 +837,29 @@ export function MessageItem({ message, previous, botName, avatarUrl, presence }:
   const text = messageText(message);
   const stamp = showStamp(message.createdAt, previous?.createdAt) ? formatStamp(message.createdAt) : null;
   const summary = message.toolSummary;
+  const failed = summary ? summary.outcome === "failed" : Boolean(message.isError);
   return (
     <>
       {stamp ? <li className="py-1 text-center text-xs text-muted">{stamp}</li> : null}
       {message.role === "toolResult" ? (
-        <li className="tool-card justify-self-start">
+        <li className={`tool-card justify-self-start${failed ? " is-error" : ""}`}>
           {summary ? (
             <>
               <p className="tool-card-title [overflow-wrap:anywhere]" data-testid="tool-summary">{summary.action}{summary.target ? ` · ${summary.target}` : ""}</p>
               <p className="[overflow-wrap:anywhere]" data-testid="tool-outcome" data-outcome={summary.outcome}>{toolOutcomeText(summary)}</p>
               <details data-testid="tool-raw" className="mt-1">
                 <summary className="cursor-pointer">原始输出</summary>
-                <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all">{text}</pre>
+                <pre className="tool-card-body">{text}</pre>
               </details>
             </>
           ) : (
             <>
-              <p className="tool-card-title">工具结果{message.toolName ? ` · ${message.toolName}` : ""}{message.isError ? " · 失败" : ""}</p>
-              <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all">{text}</pre>
+              <div className="tool-card-head">
+                <p className="tool-card-kicker">工具结果</p>
+                {message.toolName ? <p className="tool-card-name">{message.toolName}</p> : null}
+                {message.isError ? <p className="tool-card-fail">失败</p> : null}
+              </div>
+              <pre className="tool-card-body">{text}</pre>
             </>
           )}
         </li>
