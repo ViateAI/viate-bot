@@ -3,6 +3,7 @@ import type { AssistantMessage, ToolResultMessage, UserMessage } from "@earendil
 import type { MessageRecord, StepRecord, TaskRecord } from "../db/chat.js";
 import type { AttachmentRef } from "../uploads/store.js";
 import { summarizeTool, type ToolSummary } from "./tool-summary.js";
+import type { ApprovalMeta } from "../approvals/consequence.js";
 
 export interface MessageView {
   id: string;
@@ -39,6 +40,7 @@ export interface StepView {
   request: unknown;
   response: unknown;
   summary?: ToolSummary;
+  approvalMeta?: ApprovalMeta;
   startedAt: string;
   endedAt: string | null;
 }
@@ -126,6 +128,14 @@ export function stepView(row: StepRecord): StepView {
     startedAt: row.startedAt,
     endedAt: row.endedAt,
   };
+  if (row.approvalMetaJson) {
+    try {
+      const meta = approvalMetaFrom(JSON.parse(row.approvalMetaJson) as unknown);
+      if (meta) view.approvalMeta = meta;
+    } catch {
+      // 坏掉的放行记录不展示，也不挡住步骤本身。
+    }
+  }
   if (row.kind === "tool") {
     const request = view.request as { name?: unknown; args?: unknown } | null;
     const response = view.response as { text?: unknown; isError?: unknown; details?: unknown } | null;
@@ -139,6 +149,25 @@ export function stepView(row: StepRecord): StepView {
     }
   }
   return view;
+}
+
+function approvalMetaFrom(value: unknown): ApprovalMeta | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  if (!("source" in value) || !("label" in value)) return undefined;
+  const source = value.source;
+  const label = value.label;
+  if (source !== "manual" && source !== "task_grant" && source !== "auto_rule" && source !== "skip_all") return undefined;
+  if (typeof label !== "string" || label.length === 0) return undefined;
+  const meta: ApprovalMeta = { source, label };
+  if ("grantId" in value && typeof value.grantId === "string") meta.grantId = value.grantId;
+  if ("ruleId" in value && typeof value.ruleId === "string") meta.ruleId = value.ruleId;
+  if ("scopeSummary" in value && typeof value.scopeSummary === "string") meta.scopeSummary = value.scopeSummary;
+  if ("consequence" in value && typeof value.consequence === "string") {
+    if (value.consequence === "read_only" || value.consequence === "reversible_write" || value.consequence === "external_send" || value.consequence === "destructive" || value.consequence === "financial_or_privileged") {
+      meta.consequence = value.consequence;
+    }
+  }
+  return meta;
 }
 
 export function loadTranscript(rows: MessageRecord[]): AgentMessage[] {

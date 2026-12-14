@@ -122,6 +122,13 @@
       "when": 1795900000000,
       "tag": "0015_cross_user_bot_messages",
       "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "6",
+      "when": 1796000000000,
+      "tag": "0016_task_approval_grants",
+      "breakpoints": true
     }
   ]
 }

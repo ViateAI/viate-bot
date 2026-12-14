@@ -56,6 +56,7 @@ export interface StepRecord {
   status: string;
   startedAt: string;
   endedAt: string | null;
+  approvalMetaJson: string | null;
 }
 
 /** 调度和恢复只用这些元数据，不带消息正文。 */
@@ -128,6 +129,7 @@ export function chatRepository(db: AppDatabase) {
         db.$client.prepare(`update bot_messages set origin_task_id = null where origin_task_id in (${taskIds})`).run(id);
         db.$client.prepare(`delete from notifications where task_id in (${taskIds})`).run(id);
         db.$client.prepare(`delete from takeover_leases where task_id in (${taskIds})`).run(id);
+        db.$client.prepare(`delete from task_approval_grants where task_id in (${taskIds})`).run(id);
         db.$client.prepare(`delete from approvals where task_id in (${taskIds})`).run(id);
         db.$client.prepare(`delete from task_steps where task_id in (${taskIds})`).run(id);
         db.$client.prepare("delete from tasks where conversation_id = ?").run(id);
@@ -338,7 +340,7 @@ export function chatRepository(db: AppDatabase) {
     },
     insertStep(
       scope: UserScope,
-      draft: { id: string; taskId: string; seq: number; kind: string; requestJson: string; status: string },
+      draft: { id: string; taskId: string; seq: number; kind: string; requestJson: string; status: string; approvalMetaJson?: string },
     ): StepRecord | undefined {
       if (!this.findTask(scope, draft.taskId)) return undefined;
       db.insert(taskSteps)
@@ -350,6 +352,7 @@ export function chatRepository(db: AppDatabase) {
           requestJson: draft.requestJson,
           status: draft.status,
           startedAt: new Date().toISOString(),
+          ...(draft.approvalMetaJson ? { approvalMetaJson: draft.approvalMetaJson } : {}),
         })
         .run();
       return this.listSteps(scope, draft.taskId)?.find((step) => step.id === draft.id);
@@ -505,6 +508,7 @@ function toStep(row: typeof taskSteps.$inferSelect): StepRecord {
     status: row.status,
     startedAt: row.startedAt,
     endedAt: row.endedAt,
+    approvalMetaJson: row.approvalMetaJson,
   };
 }
 

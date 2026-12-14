@@ -243,6 +243,7 @@ export const taskSteps = sqliteTable("task_steps", {
   approvalId: text("approval_id"),
   startedAt: text("started_at").notNull(),
   endedAt: text("ended_at"),
+  approvalMetaJson: text("approval_meta_json"),
 });
 
 export const approvals = sqliteTable("approvals", {
@@ -260,6 +261,8 @@ export const approvals = sqliteTable("approvals", {
   consumedAt: text("consumed_at"),
   decidedBy: text("decided_by"),
   decidedAt: text("decided_at"),
+  createdAt: text("created_at"),
+  remindedAt: text("reminded_at"),
 });
 
 export const approvalRules = sqliteTable(
@@ -280,6 +283,35 @@ export const approvalRules = sqliteTable(
     createdAt: text("created_at").notNull(),
   },
   (table) => [index("approval_rules_bot_idx").on(table.botId)],
+);
+
+export const taskApprovalGrants = sqliteTable(
+  "task_approval_grants",
+  {
+    id: text("id").primaryKey(),
+    taskId: text("task_id")
+      .notNull()
+      .references(() => tasks.id),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id),
+    botId: text("bot_id")
+      .notNull()
+      .references(() => bots.id),
+    sourceApprovalId: text("source_approval_id").references(() => approvals.id),
+    tool: text("tool").notNull(),
+    category: text("category").notNull(),
+    consequence: text("consequence").notNull(),
+    scopeJson: text("scope_json").notNull(),
+    scopeSummary: text("scope_summary").notNull(),
+    expiresAt: text("expires_at").notNull(),
+    revokedAt: text("revoked_at"),
+    revokeReason: text("revoke_reason"),
+    hitCount: integer("hit_count").notNull().default(0),
+    lastHitAt: text("last_hit_at"),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [index("task_approval_grants_task_idx").on(table.taskId)],
 );
 
 export const memories = sqliteTable("memories", {

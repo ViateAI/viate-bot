@@ -27,6 +27,8 @@ import type { TakeoverLeases } from "../screen/leases.js";
 import { trackExecution, type UserFlights } from "../screen/flight.js";
 import { M2_EVENTS, terminalErrorClass } from "../m2/events.js";
 import { argsHash, READ_ONLY_TOOLS } from "../m2/risk.js";
+import type { ApprovalMeta } from "../approvals/consequence.js";
+import { revokeTaskGrants } from "../approvals/task-grants.js";
 import { notifyTaskSettled } from "../notify/index.js";
 import { emitOps, opsMinutes } from "../ops/rollup.js";
 import { routineService } from "../routines/service.js";
@@ -274,6 +276,7 @@ function storeTerminal(
     const task = chat.findTask(scope, taskId);
     if (!task || task.endedAt !== null) return undefined;
     chat.updateTask(scope, taskId, { ...patch, state, error, endedAt: now.toISOString() });
+    revokeTaskGrants(db, taskId, "task_ended", now);
     const reply = task.trigger === "bot_message"
       ? recordTerminalReply(db, { taskId, userId: scope.userId, botId: task.botId, state, error, now })
       : undefined;
@@ -358,9 +361,12 @@ export function createChatService(deps: ChatServiceDeps) {
     onResume: resumeWaiting,
     onFail: failWaiting,
   });
+  const pendingApprovalMeta = new Map<string, { tool: string; meta: ApprovalMeta }>();
   const approvalGate = createApprovalGate({
     db: deps.db,
     waitMs: deps.config.secretWaitMs,
+    remindMs: deps.config.approvalRemindMs,
+    now,
     riskyToolNames(botId: string) {
       const owner = deps.db.$client.prepare("select user_id as userId from bots where id=? and deleted_at is null").get(botId) as { userId: string } | undefined;
       const names = new Set<string>();
@@ -384,6 +390,18 @@ export function createChatService(deps: ChatServiceDeps) {
     },
     onRelease(taskId) {
       holdRun(taskId, false);
+    },
+    onApprovalMeta(taskId, meta, tool) {
+      pendingApprovalMeta.set(taskId, { tool, meta });
+    },
+    onOverdue(info) {
+      if (!info.conversationId) return;
+      deps.hub.publishUser?.(info.userId, {
+        type: "approval_overdue",
+        conversationId: info.conversationId,
+        taskId: info.taskId,
+        approvalId: info.approvalId,
+      });
     },
     summarize(taskId, tool, args) {
       if (tool === "mcp_call") return summarizeMcpCall(args);
@@ -1539,6 +1557,9 @@ export function createChatService(deps: ChatServiceDeps) {
     }
     if (event.type === "tool_execution_start") {
       seq += 1;
+      const pending = pendingApprovalMeta.get(live.id);
+      if (pending) pendingApprovalMeta.delete(live.id);
+      const approvalMetaJson = pending && pending.tool === event.toolName ? JSON.stringify(pending.meta) : undefined;
       const step = chat.insertStep(scope, {
         id: ulid(),
         taskId: live.id,
@@ -1550,6 +1571,7 @@ export function createChatService(deps: ChatServiceDeps) {
           args: scrubToolArgs(event.toolName, event.args, catalogDeps(deps), live.userId),
           toolCallId: event.toolCallId,
         }),
+        ...(approvalMetaJson ? { approvalMetaJson } : {}),
       });
       if (step) {
         openSteps.set(event.toolCallId, step.id);

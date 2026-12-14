@@ -138,6 +138,7 @@ describe("schema migration", () => {
       "stats_minute",
       "system_notices",
       "task_steps",
+      "task_approval_grants",
       "tasks",
       "takeover_leases",
       "uploads",

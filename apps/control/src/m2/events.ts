@@ -39,6 +39,7 @@ export function terminalErrorClass(error: string | null): string {
 
 export const AUDIT_ACTIONS = {
   approvalDecided: "approval.decided",
+  approvalGrantRevoked: "approval.grant_revoked",
   takeover: "takeover",
   secretForm: "secret.form",
   /** 密钥页保存。attrs 只有 name、length、created，没有明文或密文。 */

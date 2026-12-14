@@ -210,6 +210,26 @@ function Shell() {
     window.location.assign("/auth/login");
   }
 
+  useEffect(() => {
+    if (!me.data || typeof WebSocket !== "function") return;
+    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    let socket: WebSocket;
+    try {
+      socket = new WebSocket(`${protocol}//${window.location.host}/ws`);
+    } catch {
+      return;
+    }
+    socket.addEventListener("message", (event) => {
+      try {
+        const data = JSON.parse(String(event.data)) as { type?: string };
+        if (data.type === "approval_overdue") void queryClient.invalidateQueries({ queryKey: ["approvals"] });
+      } catch {
+        return;
+      }
+    });
+    return () => socket.close();
+  }, [me.data, queryClient]);
+
   const showRoster = workspace && Boolean(me.data);
   const showAdminNav = admin && Boolean(me.data?.isAdmin);
   const shellClass = showAdminNav ? "shell-admin" : showRoster ? "shell-user" : "shell-stage";
@@ -314,6 +334,15 @@ function Rail({
   onToggleTheme: () => void;
   onLogout: () => void;
 }) {
+  const pending = useQuery({
+    queryKey: ["approvals"],
+    enabled: Boolean(me),
+    retry: false,
+    refetchInterval: 15000,
+    queryFn: () => api<{ approvals: Array<{ overdue?: boolean }> }>("/api/approvals"),
+  });
+  const pendingCount = pending.data?.approvals.length ?? 0;
+  const overdue = pending.data?.approvals.some((item) => item.overdue) ?? false;
   return (
     <nav className="rail" aria-label="主导航">
       <span className="rail-logo" aria-hidden>
@@ -322,7 +351,7 @@ function Rail({
       <RailLink label="对话" active={workspace} to="/">
         <ChatIcon />
       </RailLink>
-      <RailLink label="批准" active={pathname === "/approvals"} to="/approvals">
+      <RailLink label="批准" active={pathname === "/approvals"} to="/approvals" count={pendingCount} overdue={overdue}>
         <CheckIcon />
       </RailLink>
       <RailLink label="应用" active={pathname === "/apps"} to="/apps">
@@ -365,16 +394,29 @@ function RailLink({
   active,
   testId,
   children,
+  count = 0,
+  overdue = false,
 }: {
   to: "/" | "/approvals" | "/apps" | "/secrets" | "/admin";
   label: string;
   active: boolean;
   testId?: string;
+  count?: number;
+  overdue?: boolean;
   children: ReactNode;
 }) {
   return (
-    <Link to={to} data-testid={testId} className={`rail-btn${active ? " is-active" : ""}`} aria-current={active ? "page" : undefined}>
-      {children}
+    <Link
+      to={to}
+      data-testid={testId}
+      className={`rail-btn${active ? " is-active" : ""}${overdue ? " is-overdue" : ""}`}
+      aria-current={active ? "page" : undefined}
+      aria-label={count > 0 ? `${label}，${count} 条待处理${overdue ? "，有等待超时" : ""}` : undefined}
+    >
+      <span className="rail-mark">
+        {children}
+        {count > 0 ? <span className="rail-count" data-testid="approval-count">{count > 9 ? "9+" : count}</span> : null}
+      </span>
       {label}
     </Link>
   );

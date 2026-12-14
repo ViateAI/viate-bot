@@ -56,6 +56,9 @@ export function knownToolLabel(name: string): string | undefined {
 }
 
 export function redactStep(step: StepView, detail: boolean): StepView {
+  if (!detail && step.approvalMeta) {
+    step = { ...step, approvalMeta: { source: step.approvalMeta.source, label: step.approvalMeta.label } };
+  }
   if (detail) return step;
   if (step.summary) step = { ...step, summary: { action: step.summary.action, outcome: step.summary.outcome } };
   const request = record(step.request);

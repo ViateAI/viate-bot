@@ -6,7 +6,7 @@ import { AttachmentCards, ComposerSend, PendingAttachments, composerEnterSubmits
 import { showContinueButton } from "./task-limit.js";
 import { activityLine } from "./activity.js";
 import { usesMarkdown } from "./markdown-policy.js";
-import { ApprovalList, ApprovalRules } from "./approval.js";
+import { ApprovalList, ApprovalRules, TaskGrantBar } from "./approval.js";
 import { Computer } from "./computer.js";
 import { BotMark, presenceFromTask } from "./presence.js";
 import { botAvatarUrl } from "./avatar-url.js";
@@ -130,7 +130,10 @@ export function ChatPage({ botId, requestedConversationId }: { botId: string; re
       };
       if (data.type === "machine" && data.phase) setMachine(data.phase);
       if (data.type === "delta" && typeof data.text === "string") setStream(data.text);
-      if (data.type === "message" || data.type === "task" || data.type === "step") {
+      if (data.type === "approval_overdue") {
+        void queryClient.invalidateQueries({ queryKey: ["approvals"] });
+      }
+      if (data.type === "message" || data.type === "task" || data.type === "step" || data.type === "approval_overdue") {
         if (data.type === "message") setStream("");
         void queryClient.invalidateQueries({ queryKey: ["messages", conversationId] });
         void queryClient.invalidateQueries({ queryKey: ["tasks", conversationId] });
@@ -466,6 +469,11 @@ export function ChatPage({ botId, requestedConversationId }: { botId: string; re
             </div>
           </section>
         ) : null}
+        {task && (task.state === "running" || task.state === "waiting_approval") ? (
+          <div className="dock-slot">
+            <TaskGrantBar taskId={task.id} />
+          </div>
+        ) : null}
         {task?.error === "remote_unconfirmed" ? (
           <div className="dock-slot">
             <div className="hatch-banner" data-testid="remote-unconfirmed">
@@ -766,8 +774,9 @@ function ProfilePanel({
             <ol data-testid="step-list" className="mt-2 grid gap-2">
               {steps.map((step) => {
                 const summary = step.kind === "tool" ? step.summary : undefined;
+                const auto = step.approvalMeta?.label && step.approvalMeta.label.startsWith("自动放行") ? step.approvalMeta.label : "";
                 const title = summary
-                  ? [summary.action, showProcess ? summary.target : undefined, showProcess ? toolOutcomeText(summary) : TOOL_OUTCOMES[summary.outcome]].filter(Boolean).join(" · ")
+                  ? [auto, summary.action, showProcess ? summary.target : undefined, showProcess ? toolOutcomeText(summary) : TOOL_OUTCOMES[summary.outcome]].filter(Boolean).join(" · ")
                   : `${stepTitle(step)}${step.kind === "compact" ? "" : ` · ${stepStatusText(step.status)}`}`;
                 return (
                   <li key={step.id}>

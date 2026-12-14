@@ -126,6 +126,7 @@ export interface Step {
   request: unknown;
   response: unknown;
   summary?: ToolSummary;
+  approvalMeta?: { source: string; label: string; scopeSummary?: string };
 }
 
 export function taskLabel(state: string, machine: "starting" | "ready" | "idle", error?: string | null, waitingRate?: boolean): string {

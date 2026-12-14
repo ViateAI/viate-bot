@@ -11,6 +11,22 @@ import { adminScope, userScope } from "../scope.js";
 import { profileForbidden, profileNeedsApproval } from "../agent/profile-tool.js";
 import { proposalError } from "./propose-tool.js";
 import { ruleMatches } from "./rules.js";
+import { toolHeadline, type ToolSummary } from "../agent/tool-summary.js";
+import {
+  approvalMetaLabel,
+  classifyConsequence,
+  DEFAULT_GRANT_TTL_SEC,
+  deriveGrantScope,
+  MAX_GRANT_TTL_SEC,
+  type ApprovalMeta,
+  type GrantScope,
+} from "./consequence.js";
+import {
+  insertTaskGrant,
+  matchingTaskGrant,
+  recordTaskGrantHit,
+  taskGrantsEnabled,
+} from "./task-grants.js";
 
 interface ApprovalRow {
   id: string; task_id: string; tool: string; summary: string; args_json: string; args_hash: string;
@@ -29,12 +45,49 @@ export interface ApprovalGateOptions {
   summarize?: (taskId: string, tool: string, args: unknown) => string;
   browserUrl?: (taskId: string, tool: string, args: unknown) => Promise<string | undefined>;
   mcpApp?: (taskId: string, tool: string) => string | undefined;
+  remindMs?: number;
+  now?: () => Date;
+  onApprovalMeta?: (taskId: string, meta: ApprovalMeta, tool: string) => void;
+  onOverdue?: (info: { approvalId: string; taskId: string; userId: string; botId: string; conversationId: string | null }) => void;
 }
 
 export interface ApprovalGate {
   bind(taskId: string): ToolHooks;
   arm(): Array<{ id: string; task_id: string }>;
-  decide(userId: string, id: string, decision: "allow" | "deny"): "ok" | "not_found" | "decided";
+  decide(userId: string, id: string, decision: "allow" | "deny", choice?: DecideChoice): DecideResult;
+  listPending(userId: string): Promise<PendingApprovalView[]>;
+  currentPage(taskId: string, tool: string, args: unknown): Promise<string | undefined>;
+  allowsBatch(botId: string, tool: string, args: unknown, fromBot: boolean): boolean;
+}
+
+export interface DecideChoice {
+  scope?: "once" | "task";
+  ttlSec?: number;
+  browserUrl?: string;
+}
+
+export type DecideResult = "ok" | "not_found" | "decided" | "forbidden" | "bad_request";
+
+export interface PendingApprovalView {
+  id: string;
+  taskId: string;
+  tool: string;
+  summary: string;
+  args: unknown;
+  headline: Pick<ToolSummary, "action" | "target">;
+  category: string | null;
+  consequence: string;
+  consequenceLabel: string;
+  consequenceNote: string;
+  allowTaskGrant: boolean;
+  allowBatch: boolean;
+  grantPreview: { summary: string; ttlSec: number } | null;
+  createdAt: string | null;
+  expiresAt: string | null;
+  overdue: boolean;
+  botId: string;
+  botName: string;
+  fromBot: boolean;
 }
 
 export function createApprovalGate(options: ApprovalGateOptions): ApprovalGate {
@@ -42,24 +95,73 @@ export function createApprovalGate(options: ApprovalGateOptions): ApprovalGate {
   const waiters = new Map<string, (state: string) => void>();
   const armed = new Map<string, string>();
   const timers = new Map<string, NodeJS.Timeout>();
+  const reminds = new Map<string, NodeJS.Timeout>();
   const find = db.prepare(`select a.*, b.user_id, b.id as bot_id from approvals a
     join tasks t on t.id=a.task_id join bots b on b.id=t.bot_id where a.id=?`);
 
+  function clock(): Date { return options.now?.() ?? new Date(); }
+  function riskyFor(botId: string): ReadonlySet<string> | undefined {
+    return typeof options.riskyToolNames === "function" ? options.riskyToolNames(botId) : options.riskyToolNames;
+  }
+  function consequenceFor(botId: string, tool: string, args: unknown, fromBot: boolean, browserUrl?: string) {
+    const risky = riskyFor(botId);
+    return classifyConsequence({
+      tool,
+      args,
+      fromBot,
+      ...(risky ? { risky } : {}),
+      ...(browserUrl ? { browserUrl } : {}),
+    });
+  }
+  function remindWindow(): number {
+    const raw = options.remindMs ?? 0;
+    if (raw <= 0) return 0;
+    if (raw >= options.waitMs) return Math.max(0, options.waitMs - 1);
+    return raw;
+  }
+  function emitMeta(taskId: string, tool: string, meta: ApprovalMeta) {
+    options.onApprovalMeta?.(taskId, meta, tool);
+  }
   function row(id: string): ApprovalRow | undefined { return find.get(id) as ApprovalRow | undefined; }
   function finish(id: string, state: string) {
-    const timer = timers.get(id);
-    if (timer) clearTimeout(timer);
+    clearTimeout(timers.get(id));
     timers.delete(id);
+    clearTimeout(reminds.get(id));
+    reminds.delete(id);
     waiters.get(id)?.(state);
     waiters.delete(id);
   }
   function expire(id: string, state: string) {
     const changed = db.prepare("update approvals set state=?, decided_at=? where id=? and state='pending'")
-      .run(state, new Date().toISOString(), id).changes;
+      .run(state, clock().toISOString(), id).changes;
     if (changed) finish(id, state);
   }
   function startTimer(id: string) {
     if (!timers.has(id)) timers.set(id, setTimeout(() => expire(id, "timeout"), options.waitMs));
+  }
+  function startRemind(id: string) {
+    if (reminds.has(id) || remindWindow() <= 0) return;
+    const item = db.prepare("select created_at as createdAt, reminded_at as remindedAt, state from approvals where id=?")
+      .get(id) as { createdAt: string | null; remindedAt: string | null; state: string } | undefined;
+    if (!item || item.state !== "pending" || item.remindedAt) return;
+    const created = item.createdAt ? Date.parse(item.createdAt) : clock().getTime();
+    const elapsed = Number.isFinite(created) ? clock().getTime() - created : 0;
+    const delay = Math.max(0, remindWindow() - Math.max(0, elapsed));
+    reminds.set(id, setTimeout(() => fireRemind(id), delay));
+  }
+  function fireRemind(id: string) {
+    reminds.delete(id);
+    const nowIso = clock().toISOString();
+    const changed = db.prepare("update approvals set reminded_at=? where id=? and state='pending' and reminded_at is null")
+      .run(nowIso, id).changes;
+    if (!changed) return;
+    const info = db.prepare(`select a.task_id as taskId, t.conversation_id as conversationId, t.bot_id as botId, b.user_id as userId
+      from approvals a join tasks t on t.id=a.task_id join bots b on b.id=t.bot_id where a.id=?`)
+      .get(id) as { taskId: string; conversationId: string | null; botId: string; userId: string } | undefined;
+    if (!info) return;
+    db.prepare("insert into notifications (id,user_id,bot_id,task_id,kind,created_at) values (?,?,?,?,?,?)")
+      .run(ulid(), info.userId, info.botId, info.taskId, "approval_overdue", nowIso);
+    options.onOverdue?.({ approvalId: id, ...info });
   }
   function arm() {
     const rows = db.prepare(`select a.id, a.task_id, a.state from approvals a join tasks t on t.id=a.task_id
@@ -67,21 +169,67 @@ export function createApprovalGate(options: ApprovalGateOptions): ApprovalGate {
     for (const item of rows) {
       if (armed.has(item.task_id)) continue;
       armed.set(item.task_id, item.id);
-      if (item.state === "pending") startTimer(item.id);
+      if (item.state === "pending") {
+        startTimer(item.id);
+        startRemind(item.id);
+      }
       options.onRearm?.(item.task_id, item.id);
     }
     return rows;
   }
-  function decide(userId: string, id: string, decision: "allow" | "deny"): "ok" | "not_found" | "decided" {
+  function decide(userId: string, id: string, decision: "allow" | "deny", choice?: DecideChoice): DecideResult {
     const item = row(id);
     if (!item || item.user_id !== userId) return "not_found";
+    const scope = choice?.scope ?? "once";
+    if (scope !== "once" && scope !== "task") return "bad_request";
+    if (scope === "task" && decision !== "allow") return "bad_request";
+    let ttl = DEFAULT_GRANT_TTL_SEC;
+    let grantPlan: { category: string; scope: GrantScope; summary: string } | undefined;
+    if (scope === "task") {
+      if (choice?.ttlSec !== undefined) {
+        if (!Number.isInteger(choice.ttlSec) || choice.ttlSec < 1) return "bad_request";
+        ttl = Math.min(choice.ttlSec, MAX_GRANT_TTL_SEC);
+      }
+      const task = db.prepare(`select t.trigger as trigger, b.settings_json as settingsJson
+        from tasks t join bots b on b.id=t.bot_id where t.id=?`).get(item.task_id) as { trigger: string; settingsJson: string } | undefined;
+      if (!task) return "not_found";
+      if (task.trigger === "bot_message" || !taskGrantsEnabled(options.db, task.settingsJson)) return "forbidden";
+      let parsed: unknown;
+      try { parsed = JSON.parse(item.args_json) as unknown; } catch { return "bad_request"; }
+      const risky = riskyFor(item.bot_id);
+      const classified = consequenceFor(item.bot_id, item.tool, parsed, false, choice?.browserUrl);
+      const derived = deriveGrantScope({
+        tool: item.tool,
+        args: parsed,
+        ...(risky ? { risky } : {}),
+        ...(choice?.browserUrl ? { browserUrl: choice.browserUrl } : {}),
+      });
+      const category = classifyTool(item.tool, parsed, risky);
+      if (!classified.allowTaskGrant || !derived || !category) return "forbidden";
+      grantPlan = { category, scope: derived.scope, summary: derived.summary };
+    }
     const state = decision === "allow" ? "allowed" : "denied";
+    const now = clock();
     const changed = db.prepare("update approvals set state=?, decided_by=?, decided_at=? where id=? and state='pending'")
-      .run(state, userId, new Date().toISOString(), id).changes;
+      .run(state, userId, now.toISOString(), id).changes;
     if (!changed) return "decided";
+    if (grantPlan) {
+      insertTaskGrant(options.db, {
+        taskId: item.task_id,
+        userId,
+        botId: item.bot_id,
+        sourceApprovalId: id,
+        tool: item.tool,
+        category: grantPlan.category,
+        scope: grantPlan.scope,
+        scopeSummary: grantPlan.summary,
+        ttlSec: ttl,
+        now,
+      });
+    }
     const attrs = { approvalId: id, taskId: item.task_id, tool: item.tool, state };
     auditRepository(options.db).write(adminScope(userId), AUDIT_ACTIONS.approvalDecided, id, attrs);
-    emitOps(options.db, opsMinutes, { id: ulid(), ts: new Date().toISOString(), userId, botId: item.bot_id, type: M2_EVENTS.approvalDecided, attrs });
+    emitOps(options.db, opsMinutes, { id: ulid(), ts: now.toISOString(), userId, botId: item.bot_id, type: M2_EVENTS.approvalDecided, attrs });
     finish(id, state);
     return "ok";
   }
@@ -114,6 +262,7 @@ export function createApprovalGate(options: ApprovalGateOptions): ApprovalGate {
         const gated = name === "update_bot_profile" ? profileNeedsApproval(context.args) : Boolean(category);
         if (gated) {
           auditRepository(options.db).write(adminScope(bot.user_id), "approval.skip_all", bot.id, { note: "全部免审批", taskId, tool: name });
+          emitMeta(taskId, name, { source: "skip_all", label: approvalMetaLabel("skip_all") });
         }
         return undefined;
       }
@@ -146,6 +295,36 @@ export function createApprovalGate(options: ApprovalGateOptions): ApprovalGate {
         }
       }
       if (!id) {
+        if (!fromBot && taskGrantsEnabled(options.db, bot.settings_json)) {
+          const storedGrant = db.prepare("select 1 as n from task_approval_grants where task_id=? and revoked_at is null limit 1").get(taskId);
+          if (storedGrant) {
+            const page = name === "browser_open"
+              ? stringField(args, "url")
+              : name.startsWith("browser_")
+                ? await options.browserUrl?.(taskId, name, args)
+                : undefined;
+            const hit = matchingTaskGrant(options.db, {
+              taskId,
+              tool: name,
+              args,
+              now: clock(),
+              ...(risky ? { risky } : {}),
+              ...(page ? { browserUrl: page } : {}),
+            });
+            if (hit) {
+              recordTaskGrantHit(options.db, hit.id, clock());
+              auditRepository(options.db).write(adminScope(bot.user_id), "approval.task_grant_hit", hit.id, { grantId: hit.id, taskId, tool: name });
+              emitMeta(taskId, name, {
+                source: "task_grant",
+                grantId: hit.id,
+                scopeSummary: hit.scopeSummary,
+                consequence: "reversible_write",
+                label: approvalMetaLabel("task_grant"),
+              });
+              return undefined;
+            }
+          }
+        }
         id = ulid();
         const created = db.transaction(() => {
           const changed = db.prepare("update tasks set state='waiting_approval' where id=? and state='running'").run(taskId).changes;
@@ -157,8 +336,8 @@ export function createApprovalGate(options: ApprovalGateOptions): ApprovalGate {
           } catch {
             summary = name;
           }
-          db.prepare("insert into approvals (id,task_id,tool,summary,args_json,state,args_hash) values (?,?,?,?,?,'pending',?)")
-            .run(id, taskId, name, summary, json, hash);
+          db.prepare("insert into approvals (id,task_id,tool,summary,args_json,state,args_hash,created_at) values (?,?,?,?,?,'pending',?,?)")
+            .run(id, taskId, name, summary, json, hash, clock().toISOString());
           return true;
         })();
         if (!created) return { block: true, reason: "任务不在运行中" };
@@ -166,7 +345,10 @@ export function createApprovalGate(options: ApprovalGateOptions): ApprovalGate {
       }
       const approvalId = id!;
       armed.delete(taskId);
-      if (row(approvalId)?.state === "pending") startTimer(approvalId);
+      if (row(approvalId)?.state === "pending") {
+        startTimer(approvalId);
+        startRemind(approvalId);
+      }
       const abort = () => expire(approvalId, "stopped");
       if (signal?.aborted) abort();
       else signal?.addEventListener("abort", abort, { once: true });
@@ -203,8 +385,15 @@ export function createApprovalGate(options: ApprovalGateOptions): ApprovalGate {
           }
         }
         const consumed = db.prepare("update approvals set consumed_at=? where id=? and state='allowed' and consumed_at is null and args_hash=?")
-          .run(new Date().toISOString(), approvalId, hash).changes;
-        if (consumed) return undefined;
+          .run(clock().toISOString(), approvalId, hash).changes;
+        if (consumed) {
+          emitMeta(taskId, name, {
+            source: "manual",
+            label: approvalMetaLabel("manual"),
+            consequence: consequenceFor(bot.id, name, currentArgs, fromBot).consequence,
+          });
+          return undefined;
+        }
       }
       const denied = state === "denied";
       const reason = denied && name === "install_mcp" ? "用户拒绝安装" : denied ? "用户拒绝了审批" : "审批未完成或已失效";
@@ -229,11 +418,70 @@ export function createApprovalGate(options: ApprovalGateOptions): ApprovalGate {
       if (!ruleMatches(rule, { now, tool, args, browserUrl, mcpApp })) continue;
       approvalRuleRepository(options.db).recordHit(scope, rule.id, new Date(now));
       auditRepository(options.db).write(adminScope(userId), "approval.rule_hit", rule.id, { ruleId: rule.id, taskId, tool });
+      emitMeta(taskId, tool, { source: "auto_rule", ruleId: rule.id, label: approvalMetaLabel("auto_rule") });
       return true;
     }
     return false;
   }
-  return { bind, arm, decide };
+  async function currentPage(taskId: string, tool: string, args: unknown): Promise<string | undefined> {
+    if (tool === "browser_open") return stringField(args, "url");
+    if (!tool.startsWith("browser_")) return undefined;
+    return options.browserUrl?.(taskId, tool, args);
+  }
+  function allowsBatch(botId: string, tool: string, args: unknown, fromBot: boolean): boolean {
+    return consequenceFor(botId, tool, args, fromBot).allowBatch;
+  }
+  async function listPending(userId: string): Promise<PendingApprovalView[]> {
+    const rows = db.prepare(`select a.id, a.task_id as taskId, a.tool, a.summary, a.args_json as argsJson,
+      a.created_at as createdAt, a.reminded_at as remindedAt, t.trigger as trigger, t.bot_id as botId,
+      b.name as botName, b.settings_json as settingsJson
+      from approvals a join tasks t on t.id=a.task_id join bots b on b.id=t.bot_id
+      where b.user_id=? and a.state='pending'`).all(userId) as Array<{
+      id: string; taskId: string; tool: string; summary: string; argsJson: string;
+      createdAt: string | null; remindedAt: string | null; trigger: string; botId: string; botName: string; settingsJson: string;
+    }>;
+    const views: PendingApprovalView[] = [];
+    for (const item of rows) {
+      let args: unknown = {};
+      try { args = JSON.parse(item.argsJson) as unknown; } catch { args = {}; }
+      const fromBot = item.trigger === "bot_message";
+      const risky = riskyFor(item.botId);
+      const page = await currentPage(item.taskId, item.tool, args);
+      const classified = consequenceFor(item.botId, item.tool, args, fromBot, page);
+      const enabled = taskGrantsEnabled(options.db, item.settingsJson);
+      const derived = enabled && classified.allowTaskGrant ? deriveGrantScope({
+        tool: item.tool,
+        args,
+        ...(risky ? { risky } : {}),
+        ...(page ? { browserUrl: page } : {}),
+      }) : undefined;
+      const createdMs = item.createdAt ? Date.parse(item.createdAt) : Number.NaN;
+      const windowMs = remindWindow();
+      views.push({
+        id: item.id,
+        taskId: item.taskId,
+        tool: item.tool,
+        summary: item.summary,
+        args,
+        headline: toolHeadline(item.tool, args),
+        category: classifyTool(item.tool, args, risky) ?? null,
+        consequence: classified.consequence,
+        consequenceLabel: classified.label,
+        consequenceNote: classified.note,
+        allowTaskGrant: Boolean(derived),
+        allowBatch: enabled && classified.allowBatch,
+        grantPreview: derived ? { summary: derived.summary, ttlSec: DEFAULT_GRANT_TTL_SEC } : null,
+        createdAt: item.createdAt,
+        expiresAt: Number.isFinite(createdMs) ? new Date(createdMs + options.waitMs).toISOString() : null,
+        overdue: windowMs > 0 && (item.remindedAt !== null || (Number.isFinite(createdMs) && clock().getTime() - createdMs >= windowMs)),
+        botId: item.botId,
+        botName: item.botName,
+        fromBot,
+      });
+    }
+    return views;
+  }
+  return { bind, arm, decide, listPending, currentPage, allowsBatch };
 }
 
 function stringField(args: unknown, key: string): string | undefined {

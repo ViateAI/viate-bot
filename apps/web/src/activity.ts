@@ -27,14 +27,18 @@ export interface ActivityInput {
   stream: string;
   detail: boolean;
   elapsedMs: number;
-  steps: Array<{ kind: string; status: string; request: unknown }>;
+  steps: Array<{ kind: string; status: string; request: unknown; approvalMeta?: { label?: string } | null }>;
 }
 
 export function activityLine(input: ActivityInput): string | null {
   if (input.state !== "queued" && input.state !== "running") return null;
   if (input.state === "running" && input.waitingRate) return withElapsed("请求较多，等待中", input.elapsedMs);
   const tool = input.state === "running" ? runningTool(input.steps) : undefined;
-  if (tool) return withElapsed(input.detail ? phrase(tool.request) : "正在操作", input.elapsedMs);
+  if (tool) {
+    const action = input.detail ? phrase(tool.request) : "正在操作";
+    const auto = typeof tool.approvalMeta?.label === "string" && tool.approvalMeta.label.startsWith("自动放行") ? tool.approvalMeta.label : "";
+    return withElapsed(auto ? `${auto} · ${action}` : action, input.elapsedMs);
+  }
   if (input.stream.trim()) return null;
   if (input.state === "queued") return withElapsed("排队中", input.elapsedMs);
   return withElapsed("思考中", input.elapsedMs);

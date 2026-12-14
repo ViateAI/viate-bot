@@ -64,6 +64,8 @@ export interface ControlConfig {
   visionModels: string[];
   /** request_secret 等待用户的毫秒数。超时后任务失败。 */
   secretWaitMs: number;
+  /** 审批等待超过该毫秒数后提醒一次。0 表示关闭。大于等于 secretWaitMs 时由门禁钳到超时前。 */
+  approvalRemindMs: number;
   port: number;
   dev: boolean;
   databasePath: string;
@@ -114,6 +116,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ControlConfig 
     metricsToken: optional(env, "VB_METRICS_TOKEN", ""),
     visionModels: list(env, "VB_VISION_MODELS"),
     secretWaitMs: positive(env, "VB_SECRET_WAIT_MS", 30 * 60 * 1000),
+    approvalRemindMs: integer(env, "VB_APPROVAL_REMIND_MS", 300_000),
     port: integer(env, "VB_CONTROL_PORT", 3000),
     dev: env.VB_DEV === "1",
     databasePath: join(dataDir, "viate-bot.sqlite"),

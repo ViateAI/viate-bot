@@ -626,6 +626,7 @@ export function AdminSettings() {
       fsConfine: boolean;
       fsConfineConfig?: { enabled: boolean; allow: string[]; deny: string[] };
       crossUserBotMessaging?: boolean;
+      taskApprovalGrants?: boolean;
     }>("/api/admin/settings"),
   });
   const [prompt, setPrompt] = useState("");
@@ -636,6 +637,8 @@ export function AdminSettings() {
   const confineOn = confineDraft ?? settings.data?.fsConfine ?? true;
   const [crossDraft, setCrossDraft] = useState<boolean | null>(null);
   const crossOn = crossDraft ?? settings.data?.crossUserBotMessaging ?? false;
+  const [taskGrantDraft, setTaskGrantDraft] = useState<boolean | null>(null);
+  const taskGrantsOn = taskGrantDraft ?? settings.data?.taskApprovalGrants ?? true;
   const [allowText, setAllowText] = useState<string | null>(null);
   const [denyText, setDenyText] = useState<string | null>(null);
   const [listError, setListError] = useState("");
@@ -675,6 +678,13 @@ export function AdminSettings() {
     mutationFn: (enabled: boolean) => api("/api/admin/bot-cross-user", { method: "PUT", body: JSON.stringify({ enabled }) }),
     onSuccess: async () => {
       setCrossDraft(null);
+      await confineClient.invalidateQueries({ queryKey: ["admin-settings"] });
+    },
+  });
+  const saveTaskGrants = useMutation({
+    mutationFn: (enabled: boolean) => api("/api/admin/task-approval-grants", { method: "PUT", body: JSON.stringify({ enabled }) }),
+    onSuccess: async () => {
+      setTaskGrantDraft(null);
       await confineClient.invalidateQueries({ queryKey: ["admin-settings"] });
     },
   });
@@ -786,6 +796,23 @@ export function AdminSettings() {
             }}
           />
           <span className="min-w-0">允许同部署跨用户 bot 通信。默认关闭。关闭时 bot 只能给同一用户的其他 bot 发消息，也不会暴露其他同事的 bot。开启后，同一部署内活跃用户的 bot 可以互相发消息。</span>
+        </label>
+      </section>
+      <section className="grid gap-3 rounded-xl border border-line bg-surface p-4">
+        <h2 className="text-sm font-medium">任务级审批</h2>
+        <label className="flex items-start gap-2 text-sm">
+          <input
+            data-testid="task-approval-grants"
+            className="mt-1"
+            type="checkbox"
+            checked={taskGrantsOn}
+            onChange={(event) => {
+              const enabled = event.target.checked;
+              setTaskGrantDraft(enabled);
+              saveTaskGrants.mutate(enabled);
+            }}
+          />
+          <span className="min-w-0">允许任务级临时授权和批量放行。默认开启。关闭后审批退回逐次确认，已有的本任务授权不再匹配。</span>
         </label>
       </section>
       <section className="grid gap-3 rounded-xl border border-line bg-surface p-4">

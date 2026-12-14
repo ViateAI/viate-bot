@@ -226,6 +226,37 @@ textarea::placeholder {
   height: 20px;
 }
 
+.rail-mark {
+  position: relative;
+  display: grid;
+  place-items: center;
+}
+
+.rail-count {
+  position: absolute;
+  top: -7px;
+  right: -12px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--amber-border);
+  color: #1c1917;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+}
+
+.rail-btn.is-overdue {
+  color: var(--amber-fg);
+  box-shadow: inset 0 0 0 1px var(--amber-border);
+}
+
+.decide.is-overdue {
+  box-shadow: inset 3px 0 0 var(--amber-border);
+}
+
 .rail-btn:hover {
   background: var(--bg-hover);
   color: var(--fg-primary);

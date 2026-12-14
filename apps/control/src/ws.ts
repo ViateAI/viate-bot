@@ -25,6 +25,7 @@ interface SocketState {
 
 export interface Hub {
   publish(conversationId: string, event: ChatEvent): void;
+  publishUser(userId: string, event: ChatEvent): void;
   disconnect(userId: string): void;
 }
 
@@ -39,6 +40,13 @@ export function createHub(): SocketHub {
       const payload = JSON.stringify(event);
       for (const state of sockets) {
         if (!state.conversations.has(conversationId)) continue;
+        if (state.socket.readyState === state.socket.OPEN) state.socket.send(payload);
+      }
+    },
+    publishUser(userId, event) {
+      const payload = JSON.stringify(event);
+      for (const state of sockets) {
+        if (state.userId !== userId) continue;
         if (state.socket.readyState === state.socket.OPEN) state.socket.send(payload);
       }
     },

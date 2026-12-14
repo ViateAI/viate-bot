@@ -11,6 +11,14 @@ export interface Approval {
   summary?: string;
   headline?: Pick<ToolSummary, "action" | "target">;
   category?: string | null;
+  consequence?: string;
+  consequenceLabel?: string;
+  consequenceNote?: string;
+  allowTaskGrant?: boolean;
+  allowBatch?: boolean;
+  grantPreview?: { summary: string; ttlSec: number } | null;
+  overdue?: boolean;
+  fromBot?: boolean;
 }
 
 interface InstallCard {
@@ -43,6 +51,13 @@ const quietButton = "ui-btn-ghost border-0 disabled:cursor-not-allowed";
 const alertClass = "ui-alert";
 const detailClass = "grid min-w-0 gap-1 [overflow-wrap:anywhere]";
 const preClass = "pre-scroll max-h-40 whitespace-pre-wrap break-all p-2 text-xs";
+
+function formatTtl(sec: number): string {
+  if (sec % 3600 === 0 && sec >= 3600) return `${sec / 3600} 小时`;
+  if (sec % 60 === 0) return `${sec / 60} 分钟`;
+  return `${sec} 秒`;
+}
+
 const riskText: Record<string, string> = {
   shell: "Shell 命令 · 以 bot 用户在 bot 的机器上运行，可读写或删除 bot 有权限的文件、启动进程、访问网络",
   fs_write: "写入文件 · 会新建或覆盖该路径的文件",
@@ -54,38 +69,72 @@ const riskText: Record<string, string> = {
 
 export function ApprovalList({ taskId, headingLevel = "h3" }: { taskId?: string; headingLevel?: "h2" | "h3" }) {
   const client = useQueryClient();
+  const [selected, setSelected] = useState<Record<string, true>>({});
   const approvals = useQuery({ queryKey: ["approvals"], queryFn: () => api<{ approvals: Approval[] }>("/api/approvals"), refetchInterval: 3000 });
   const decide = useMutation({
-    mutationFn: ({ id, decision }: { id: string; decision: "allow" | "deny" }) => api(`/api/approvals/${encodeURIComponent(id)}/decide`, { method: "POST", body: JSON.stringify({ decision }) }),
+    mutationFn: ({ id, decision, scope }: { id: string; decision: "allow" | "deny"; scope?: "once" | "task" }) => api(`/api/approvals/${encodeURIComponent(id)}/decide`, { method: "POST", body: JSON.stringify({ decision, ...(scope === "task" ? { scope: "task" } : {}) }) }),
     onSuccess: () => {
+      void client.invalidateQueries({ queryKey: ["approvals"] });
+      void client.invalidateQueries({ queryKey: ["tasks"] });
+      void client.invalidateQueries({ queryKey: ["approval-grants"] });
+    },
+  });
+  const batch = useMutation({
+    mutationFn: async ({ ids, decision }: { ids: string[]; decision: "allow" | "deny" }) => {
+      const payload = await api<{ results: Array<{ ok: boolean; error?: string }> }>("/api/approvals/batch-decide", { method: "POST", body: JSON.stringify({ ids, decision }) });
+      const failed = payload.results.filter((item) => !item.ok).map((item) => item.error).filter((item): item is string => Boolean(item));
+      if (failed.length > 0) throw new Error(failed.join("；"));
+    },
+    onSuccess: () => {
+      setSelected({});
       void client.invalidateQueries({ queryKey: ["approvals"] });
       void client.invalidateQueries({ queryKey: ["tasks"] });
     },
   });
   const items = (approvals.data?.approvals ?? []).filter((item) => !taskId || item.taskId === taskId);
+  const queue = !taskId;
+  const chosen = items.filter((item) => selected[item.id]).map((item) => item.id);
   return <>
     {approvals.isError ? <p role="alert" className={alertClass}>无法加载审批</p> : null}
     {decide.isError ? <p role="alert" className={alertClass}>{decide.error.message}</p> : null}
+    {batch.isError ? <p role="alert" className={alertClass}>{batch.error.message}</p> : null}
     {approvals.isPending ? <p className="text-sm text-muted">正在加载待批准操作…</p> : null}
     {approvals.data && items.length === 0 ? <p className="text-sm text-muted">{taskId ? "这条任务没有待批准操作" : "没有待批准操作"}</p> : null}
+    {queue && items.length > 0 ? (
+      <div data-testid="approval-batch" className="flex flex-wrap items-center gap-2">
+        <button type="button" className={primaryButton} disabled={batch.isPending || chosen.length === 0} onClick={() => batch.mutate({ ids: chosen, decision: "allow" })}>批量允许</button>
+        <button type="button" className={secondaryButton} disabled={batch.isPending || chosen.length === 0} onClick={() => batch.mutate({ ids: chosen, decision: "deny" })}>批量拒绝</button>
+        <span className="text-xs text-muted">已选 {chosen.length} 条可逆写操作</span>
+      </div>
+    ) : null}
     <div className="grid gap-3">
       {items.map((item) => (
         <ApprovalCard
           key={item.id}
           item={item}
-          pending={decide.isPending}
+          pending={decide.isPending || batch.isPending}
           headingLevel={headingLevel}
-          onDecide={(decision) => decide.mutate({ id: item.id, decision })}
+          queue={queue}
+          selected={Boolean(selected[item.id])}
+          onToggle={(id, checked) => setSelected((current) => {
+            const next = { ...current };
+            if (checked) next[id] = true;
+            else delete next[id];
+            return next;
+          })}
+          onDecide={(decision, scope) => decide.mutate({ id: item.id, decision, ...(scope ? { scope } : {}) })}
         />
       ))}
     </div>
   </>;
 }
 
-export function ApprovalCard({ item, pending, onDecide, headingLevel = "h3" }: { item: Approval; pending: boolean; onDecide: (decision: "allow" | "deny") => void; headingLevel?: "h2" | "h3" }) {
+export function ApprovalCard({ item, pending, onDecide, headingLevel = "h3", queue = false, selected = false, onToggle }: { item: Approval; pending: boolean; onDecide: (decision: "allow" | "deny", scope?: "once" | "task") => void; headingLevel?: "h2" | "h3"; queue?: boolean; selected?: boolean; onToggle?: (id: string, checked: boolean) => void }) {
   const view = approvalView(item);
   const Title = headingLevel;
   const allowDisabled = pending || (item.tool === "install_mcp" && !installCard(item.summary)) || (item.tool === "request_app_publish" && !publishCard(item.summary));
+  const high = item.consequence !== undefined && item.consequence !== "reversible_write" && item.consequence !== "read_only";
+  const batchReason = item.allowBatch ? "选择以批量处理" : item.fromBot ? "bot 消息触发，须逐条确认" : "高后果操作，须逐条确认";
   const grantClass = view.details
     ? "col-span-2 col-start-1 row-start-3 min-w-0 font-medium [overflow-wrap:anywhere] *:min-w-0 *:[overflow-wrap:anywhere] [&_*]:min-w-0 [&_*]:[overflow-wrap:anywhere] @min-[40rem]:col-span-1"
     : "col-span-2 col-start-1 row-start-2 min-w-0 font-medium [overflow-wrap:anywhere] *:min-w-0 *:[overflow-wrap:anywhere] [&_*]:min-w-0 [&_*]:[overflow-wrap:anywhere] @min-[40rem]:col-span-1";
@@ -93,13 +142,23 @@ export function ApprovalCard({ item, pending, onDecide, headingLevel = "h3" }: {
     ? "col-span-2 col-start-1 row-start-4 flex min-w-0 flex-wrap items-center gap-2 @min-[40rem]:col-span-1 @min-[40rem]:col-start-3 @min-[40rem]:row-start-3 @min-[40rem]:justify-end"
     : "col-span-2 col-start-1 row-start-3 flex min-w-0 flex-wrap items-center gap-2 @min-[40rem]:col-span-1 @min-[40rem]:col-start-3 @min-[40rem]:row-start-2 @min-[40rem]:justify-end";
   return (
-    <article data-testid="approval-item" className={`decide ${approvalTone(item)} @container min-w-0 p-3 text-sm`}>
+    <article data-testid="approval-item" data-overdue={item.overdue ? "true" : "false"} className={`decide ${approvalTone(item)} @container min-w-0 p-3 text-sm${item.overdue ? " is-overdue" : ""}`}>
+      {item.consequenceLabel ? <p data-testid="consequence-badge" data-consequence={item.consequence} className={`mb-2 text-xs font-medium [overflow-wrap:anywhere] ${high ? "text-amber-fg" : "text-secondary"}`}>{item.consequenceLabel}{item.consequenceNote ? ` · ${item.consequenceNote}` : ""}</p> : null}
+      {item.overdue ? <p data-testid="approval-overdue" className="mb-2 text-xs font-medium text-amber-fg">等待已超过提醒时间，请处理</p> : null}
+      {queue ? (
+        <label className="mb-2 flex min-h-11 items-center gap-2 text-xs">
+          <input data-testid={`batch-approval-${item.id}`} className="size-4 accent-primary" type="checkbox" disabled={!item.allowBatch || pending} checked={selected} aria-label={batchReason} onChange={(event) => onToggle?.(item.id, event.target.checked)} />
+          <span>{batchReason}</span>
+        </label>
+      ) : null}
       <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_5.5rem] items-start gap-x-3 gap-y-2 @min-[40rem]:grid-cols-[minmax(0,1fr)_5.5rem_minmax(0,18rem)]">
         <Title className="col-start-1 row-start-1 min-w-0 font-medium [overflow-wrap:anywhere]" data-testid={item.tool === "install_mcp" && installCard(item.summary) ? "install-title" : undefined}>{view.title}</Title>
         <p className="col-start-2 row-start-1 text-right font-medium text-amber-fg">待批准</p>
         {view.details ? <div className="col-span-2 col-start-1 row-start-2 min-w-0 text-secondary @min-[40rem]:col-span-1">{view.details}</div> : null}
         <div className={grantClass} data-testid="approval-grant">{view.grant}</div>
         <div className={actionClass}>
+          {item.allowTaskGrant && item.grantPreview ? <p data-testid="task-grant-preview" className="basis-full min-w-0 text-xs text-secondary [overflow-wrap:anywhere]">本任务内同类放行：{item.grantPreview.summary}，{formatTtl(item.grantPreview.ttlSec)}后失效</p> : null}
+          {item.allowTaskGrant ? <button type="button" className={secondaryButton} disabled={pending} data-testid={`task-grant-${item.id}`} onClick={() => onDecide("allow", "task")}>本任务内同类放行</button> : null}
           <button type="button" className={primaryButton} disabled={allowDisabled} data-testid={`allow-approval-${item.id}`} onClick={() => onDecide("allow")}>允许</button>
           <button type="button" className={secondaryButton} disabled={pending} data-testid={`deny-approval-${item.id}`} onClick={() => onDecide("deny")}>拒绝</button>
           {canRemember(item.tool) ? <RememberRule id={item.id} /> : null}
@@ -352,13 +411,17 @@ interface RuleRow {
 export function ApprovalRules({ botId }: { botId: string }) {
   const client = useQueryClient();
   const rules = useQuery({ queryKey: ["approval-rules", botId], queryFn: () => api<{ rules: RuleRow[] }>(`/api/bots/${botId}/approval-rules`) });
-  const settings = useQuery({ queryKey: ["approval-settings", botId], queryFn: () => api<{ approveNone: boolean }>(`/api/bots/${botId}/approval-settings`) });
+  const settings = useQuery({ queryKey: ["approval-settings", botId], queryFn: () => api<{ approveNone: boolean; taskApprovalEnabled?: boolean }>(`/api/bots/${botId}/approval-settings`) });
   const [category, setCategory] = useState("shell");
   const [value, setValue] = useState("");
   const [expiresAt, setExpiresAt] = useState("");
   const [error, setError] = useState("");
   const toggle = useMutation({
     mutationFn: (approveNone: boolean) => api(`/api/bots/${botId}/approval-settings`, { method: "PUT", body: JSON.stringify({ approveNone }) }),
+    onSuccess: async () => { await client.invalidateQueries({ queryKey: ["approval-settings", botId] }); },
+  });
+  const toggleTask = useMutation({
+    mutationFn: (taskApprovalEnabled: boolean) => api(`/api/bots/${botId}/approval-settings`, { method: "PUT", body: JSON.stringify({ taskApprovalEnabled }) }),
     onSuccess: async () => { await client.invalidateQueries({ queryKey: ["approval-settings", botId] }); },
   });
   const create = useMutation({
@@ -383,6 +446,10 @@ export function ApprovalRules({ botId }: { botId: string }) {
       <label className="mt-3 flex items-center gap-2 text-sm">
         <input data-testid="approve-none" className="size-4 accent-primary" type="checkbox" checked={settings.data?.approveNone === true} onChange={(event) => toggle.mutate(event.target.checked)} />
         全部免审批
+      </label>
+      <label className="mt-3 flex min-h-11 items-center gap-2 text-sm">
+        <input data-testid="task-approval-enabled" className="size-4 accent-primary" type="checkbox" checked={settings.data?.taskApprovalEnabled !== false} onChange={(event) => toggleTask.mutate(event.target.checked)} />
+        允许本任务内同类放行
       </label>
       <p data-testid="approve-none-risk" className="mt-2 text-sm text-amber-fg">网页中的提示注入可能让 bot 在无人确认的情况下安装 MCP 或永久改写自己的提示词。</p>
       {rules.isPending ? <p className="mt-2 text-sm text-muted">正在加载规则…</p> : null}
@@ -424,6 +491,46 @@ function matchFor(category: string, value: string): unknown {
   if (category === "fs_write") return { pathPrefix: value };
   const [app, tool] = value.split(/\s+/, 2);
   return { app, ...(tool ? { tool } : {}) };
+}
+
+interface TaskGrantRow {
+  id: string;
+  scopeSummary: string;
+  hitCount: number;
+  active: boolean;
+  expiresAt: string;
+}
+
+export function TaskGrantBar({ taskId }: { taskId: string }) {
+  const client = useQueryClient();
+  const grants = useQuery({
+    queryKey: ["approval-grants", taskId],
+    queryFn: () => api<{ grants: TaskGrantRow[] }>(`/api/tasks/${encodeURIComponent(taskId)}/approval-grants`),
+  });
+  const revoke = useMutation({
+    mutationFn: () => api(`/api/tasks/${encodeURIComponent(taskId)}/approval-grants`, { method: "DELETE" }),
+    onSuccess: async () => { await client.invalidateQueries({ queryKey: ["approval-grants", taskId] }); },
+  });
+  const rows = grants.data?.grants ?? [];
+  if (grants.isError) return <p role="alert" className={alertClass}>{grants.error.message}</p>;
+  if (!grants.data || rows.length === 0) return null;
+  const active = rows.some((row) => row.active);
+  return (
+    <section data-testid="task-grants" className="grid gap-2 rounded-2xl bg-surface px-3 py-3 text-sm">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-sm font-medium">本任务临时授权</h2>
+        {active ? <button type="button" className={secondaryButton} data-testid="revoke-task-grants" disabled={revoke.isPending} onClick={() => revoke.mutate()}>恢复严格审批</button> : null}
+      </div>
+      <ul className="grid gap-1">
+        {rows.map((row) => (
+          <li key={row.id} className="text-xs text-secondary [overflow-wrap:anywhere]">
+            {row.active ? "生效" : "已失效"} · {row.scopeSummary} · 命中 {row.hitCount}
+          </li>
+        ))}
+      </ul>
+      {revoke.isError ? <p role="alert" className={alertClass}>{revoke.error.message}</p> : null}
+    </section>
+  );
 }
 
 export function Approvals() {

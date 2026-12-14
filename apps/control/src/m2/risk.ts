@@ -63,6 +63,8 @@ export interface BotRuntimeSettings {
   approveShell: boolean;
   /** 全部免审批。默认关。不能由 bot 修改。 */
   approveNone: boolean;
+  /** 缺省开启。关闭后不做任务级授权，也不批量放行。 */
+  taskApprovalEnabled?: boolean;
 }
 
 const ALWAYS: Record<string, true> = {
@@ -127,14 +129,19 @@ export function readBotSettings(settingsJson: string): BotRuntimeSettings {
   try {
     parsed = JSON.parse(settingsJson) as unknown;
   } catch {
-    return { alwaysAllow: [], approveShell: false, approveNone: false };
+    return { alwaysAllow: [], approveShell: false, approveNone: false, taskApprovalEnabled: true };
   }
-  if (!parsed || typeof parsed !== "object") return { alwaysAllow: [], approveShell: false, approveNone: false };
+  if (!parsed || typeof parsed !== "object") return { alwaysAllow: [], approveShell: false, approveNone: false, taskApprovalEnabled: true };
   const record = parsed as Record<string, unknown>;
   const alwaysAllow = Array.isArray(record.alwaysAllow)
     ? record.alwaysAllow.filter((item): item is AlwaysAllow => typeof item === "string" && ALWAYS[item] === true)
     : [];
-  return { alwaysAllow, approveShell: record.approveShell === true, approveNone: record.approveNone === true };
+  return {
+    alwaysAllow,
+    approveShell: record.approveShell === true,
+    approveNone: record.approveNone === true,
+    taskApprovalEnabled: record.taskApprovalEnabled !== false,
+  };
 }
 
 function sortKeys(value: unknown): unknown {
