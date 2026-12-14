@@ -8,6 +8,7 @@ import {
   listMachines,
   machineStats,
   provisionUser,
+  provisionBatch,
   selfServeProvision,
   rebuildMachine,
   restartMachine,
@@ -69,6 +70,12 @@ export function registerAdminRoutes(app: FastifyInstance, deps: ProvisionDeps & 
     if (!scope) return reply.code(404).send({ error: "找不到" });
     const body = record(request.body);
     const spec = readSpec(body.spec);
+    const budget = nullableLimit(body, "taskTokenBudget");
+    const steps = nullableLimit(body, "taskMaxSteps");
+    const duration = nullableLimit(body, "taskMaxDurationSec");
+    if (budget === null) return reply.code(400).send({ error: "token 预算必须是非负整数" });
+    if (steps === null) return reply.code(400).send({ error: "步数上限必须是非负整数" });
+    if (duration === null) return reply.code(400).send({ error: "时长上限必须是非负整数" });
     try {
       const result = await provisionUser(deps, scope, {
         ...(typeof body.userId === "string" ? { userId: body.userId } : {}),
@@ -82,11 +89,45 @@ export function registerAdminRoutes(app: FastifyInstance, deps: ProvisionDeps & 
         ...(typeof body.maxBots === "number" ? { maxBots: body.maxBots } : {}),
         ...(typeof body.maxConcurrentTasks === "number" ? { maxConcurrentTasks: body.maxConcurrentTasks } : {}),
         ...(typeof body.maxRoutines === "number" ? { maxRoutines: body.maxRoutines } : {}),
-        ...("taskTokenBudget" in body && body.taskTokenBudget !== null ? { taskTokenBudget: body.taskTokenBudget as number } : {}),
-        ...("taskMaxSteps" in body && body.taskMaxSteps !== null ? { taskMaxSteps: body.taskMaxSteps as number } : {}),
-        ...("taskMaxDurationSec" in body && body.taskMaxDurationSec !== null ? { taskMaxDurationSec: body.taskMaxDurationSec as number } : {}),
+        ...budget,
+        ...steps,
+        ...duration,
       });
       return reply.code(201).send(result);
+    } catch (error) {
+      return sendError(reply, error);
+    }
+  });
+
+  app.post("/api/admin/users/provision-batch", async (request, reply) => {
+    const scope = actor(request);
+    if (!scope) return reply.code(404).send({ error: "找不到" });
+    const body = record(request.body);
+    const spec = readSpec(body.spec);
+    if (body.spec != null && !spec) return reply.code(400).send({ error: "cpu、memMb、diskGb 必须是数字" });
+    const budget = nullableLimit(body, "taskTokenBudget");
+    const steps = nullableLimit(body, "taskMaxSteps");
+    const duration = nullableLimit(body, "taskMaxDurationSec");
+    if (budget === null) return reply.code(400).send({ error: "token 预算必须是非负整数" });
+    if (steps === null) return reply.code(400).send({ error: "步数上限必须是非负整数" });
+    if (duration === null) return reply.code(400).send({ error: "时长上限必须是非负整数" });
+    const targets = Array.isArray(body.targets) ? body.targets : [];
+    try {
+      const result = await provisionBatch(deps, scope, {
+        templateId: typeof body.templateId === "string" ? body.templateId : "",
+        ...(typeof body.channelId === "string" ? { channelId: body.channelId } : {}),
+        ...(typeof body.model === "string" ? { model: body.model } : {}),
+        ...(spec ? { spec } : {}),
+        ...(typeof body.maxBots === "number" ? { maxBots: body.maxBots } : {}),
+        ...(typeof body.maxConcurrentTasks === "number" ? { maxConcurrentTasks: body.maxConcurrentTasks } : {}),
+        ...(typeof body.maxRoutines === "number" ? { maxRoutines: body.maxRoutines } : {}),
+        ...budget,
+        ...steps,
+        ...duration,
+        ...(body.installApps === false ? { installApps: false } : {}),
+        targets: targets.map(readBatchTarget),
+      });
+      return result;
     } catch (error) {
       return sendError(reply, error);
     }
@@ -421,6 +462,16 @@ async function act(
 
 function templateBody(body: unknown) {
   const recordBody = record(body);
+  const spec = recordBody.spec === null ? null : readSpec(recordBody.spec);
+  if (recordBody.spec != null && spec === undefined) throw new AdminRejected("cpu、memMb、diskGb 必须是数字", 400);
+  const limits = [
+    takeTemplateLimit(recordBody, "maxBots", "maxBots 必须是正整数"),
+    takeTemplateLimit(recordBody, "maxConcurrentTasks", "maxConcurrentTasks 必须是正整数"),
+    takeTemplateLimit(recordBody, "maxRoutines", "maxRoutines 必须是非负整数"),
+    takeTemplateLimit(recordBody, "taskTokenBudget", "token 预算必须是非负整数"),
+    takeTemplateLimit(recordBody, "taskMaxSteps", "步数上限必须是非负整数"),
+    takeTemplateLimit(recordBody, "taskMaxDurationSec", "时长上限必须是非负整数"),
+  ];
   return {
     ...(typeof recordBody.name === "string" ? { name: recordBody.name } : {}),
     ...(typeof recordBody.description === "string" ? { description: recordBody.description } : {}),
@@ -428,7 +479,26 @@ function templateBody(body: unknown) {
     ...(typeof recordBody.defaultModel === "string" ? { defaultModel: recordBody.defaultModel } : {}),
     ...(typeof recordBody.welcome === "string" ? { welcome: recordBody.welcome } : {}),
     ...(Array.isArray(recordBody.initialMemories) ? { initialMemories: recordBody.initialMemories.filter((item) => typeof item === "string") } : {}),
+    ...(spec === undefined ? {} : { spec }),
+    ...limits[0],
+    ...limits[1],
+    ...limits[2],
+    ...limits[3],
+    ...limits[4],
+    ...limits[5],
+    ...(recordBody.preinstalledAppIds === null ? { preinstalledAppIds: null } : {}),
+    ...(Array.isArray(recordBody.preinstalledAppIds) ? { preinstalledAppIds: recordBody.preinstalledAppIds.filter((item) => typeof item === "string") } : {}),
   };
+}
+
+function takeTemplateLimit(body: Record<string, unknown>, key: string, message: string): Record<string, number | null> {
+  const value = nullableLimit(body, key);
+  if (value === null) throw new AdminRejected(message, 400);
+  if (key === "maxBots" || key === "maxConcurrentTasks") {
+    const number = value[key];
+    if (typeof number === "number" && number < 1) throw new AdminRejected(message, 400);
+  }
+  return value;
 }
 
 function readSpec(value: unknown): MachineSpec | undefined {
@@ -447,6 +517,25 @@ function limitOf(raw: string | undefined): number {
 function record(body: unknown): Record<string, unknown> {
   if (body && typeof body === "object" && !Array.isArray(body)) return body as Record<string, unknown>;
   return {};
+}
+
+function readBatchTarget(value: unknown): { userId?: string; subject?: string; email?: string; name?: string } {
+  const target = record(value);
+  return {
+    ...(typeof target.userId === "string" ? { userId: target.userId } : {}),
+    ...(typeof target.subject === "string" ? { subject: target.subject } : {}),
+    ...(typeof target.email === "string" ? { email: target.email } : {}),
+    ...(typeof target.name === "string" ? { name: target.name } : {}),
+  };
+}
+
+/** null 表示字段非法。缺省字段不出现在结果里。显式 null 会传下去，用来盖过模板默认值。 */
+function nullableLimit(body: Record<string, unknown>, key: string): Record<string, number | null> | null {
+  if (!(key in body)) return {};
+  const value = body[key];
+  if (value === null) return { [key]: null };
+  if (typeof value === "number" && Number.isInteger(value) && value >= 0) return { [key]: value };
+  return null;
 }
 
 function isStringList(value: unknown): value is string[] {

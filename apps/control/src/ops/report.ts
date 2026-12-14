@@ -2,8 +2,9 @@ import { timingSafeEqual } from "node:crypto";
 import { and, eq, gte, sql } from "drizzle-orm";
 import type { AppDatabase } from "../db/index.js";
 import { routineRunRepository, type RoutinePunctuality } from "../db/routines.js";
-import { events, machines, quotas, tasks, usageHourly } from "../db/schema.js";
+import { events, machines, quotas, tasks, usageHourly, users } from "../db/schema.js";
 import { M2_EVENTS } from "../m2/events.js";
+import { readGlobalTaskTokenBudget } from "../task-budget.js";
 import { schedulerScope, type AdminScope } from "../scope.js";
 
 export function authorizeMetrics(header: string | undefined, token: string): boolean {
@@ -107,6 +108,215 @@ export function adminOverview(db: AppDatabase, now: Date, scope: AdminScope = sc
     ],
     routinePunctuality7d: routineRunRepository(db).punctuality(scope, now),
   };
+}
+
+export type ClusterWindow = "24h" | "7d";
+
+export interface ClusterMember {
+  userId: string;
+  email: string;
+  name: string;
+  machineId: string | null;
+  machineState: string | null;
+  machineAnomalies: Array<"heartbeat" | "disk" | "error">;
+  lastHeartbeatAt: string | null;
+  botCount: number;
+  activity: "waiting_approval" | "waiting_input" | "waiting_takeover" | "running" | "queued" | "idle";
+  waitingApprovalCount: number;
+  waitingInputCount: number;
+  waitingTakeoverCount: number;
+  runningCount: number;
+  queuedCount: number;
+  failedTasks: number;
+  budgetExceededCount: number;
+  stuck: boolean;
+  stuckReasons: string[];
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  totalTokens: number;
+  costUsd: number | null;
+  taskTokenBudget: number | null;
+}
+
+const ACTIVITY_PRIORITY = ["waiting_approval", "waiting_input", "waiting_takeover", "running", "queued"] as const;
+
+export function clusterMembers(db: AppDatabase, now: Date, window: ClusterWindow, envTaskTokenBudget?: number): ClusterMember[] {
+  const start = new Date(now.getTime() - (window === "7d" ? 7 : 1) * 24 * 60 * 60 * 1000);
+  const startIso = start.toISOString();
+  const hour = startIso.slice(0, 13);
+  const globalBudget = readGlobalTaskTokenBudget(db);
+  const people = db
+    .select({
+      userId: users.id,
+      email: users.email,
+      name: users.name,
+      taskTokenBudget: quotas.taskTokenBudget,
+      machineId: machines.id,
+      machineState: machines.state,
+      lastHeartbeatAt: machines.lastHeartbeatAt,
+    })
+    .from(quotas)
+    .innerJoin(users, eq(users.id, quotas.userId))
+    .leftJoin(machines, eq(machines.userId, users.id))
+    .all();
+  const botCounts = countBy(db, "select user_id as id, count(*) as n from bots where deleted_at is null group by user_id");
+  const active = db.$client
+    .prepare(
+      `select b.user_id as id, t.state as state, count(*) as n
+       from tasks t join bots b on b.id = t.bot_id
+       where b.deleted_at is null and t.state in ('waiting_approval','waiting_input','waiting_takeover','running','queued')
+       group by b.user_id, t.state`,
+    )
+    .all() as Array<{ id: string; state: string; n: number }>;
+  const activeByUser = new Map<string, Map<string, number>>();
+  for (const row of active) {
+    const bucket = activeByUser.get(row.id) ?? new Map<string, number>();
+    bucket.set(row.state, Number(row.n));
+    activeByUser.set(row.id, bucket);
+}
+  const failed = countBy(
+    db,
+    `select b.user_id as id, count(*) as n
+     from tasks t join bots b on b.id = t.bot_id
+     where b.deleted_at is null and t.state = 'failed' and coalesce(t.ended_at, t.started_at) >= ?
+     group by b.user_id`,
+    startIso,
+  );
+  const budgetHits = countBy(
+    db,
+    `select b.user_id as id, count(*) as n
+     from tasks t join bots b on b.id = t.bot_id
+     where b.deleted_at is null and t.state = 'failed' and coalesce(t.ended_at, t.started_at) >= ?
+       and t.error like '已达到单任务 token 预算%'
+     group by b.user_id`,
+    startIso,
+  );
+  const usage = new Map<string, UsageSum>();
+  const usageRows = db.$client
+    .prepare(
+      `select user_id as id,
+         sum(requests) as requests,
+         sum(input_tokens) as inputTokens,
+         sum(output_tokens) as outputTokens,
+         sum(cache_read_tokens) as cacheReadTokens,
+         sum(cache_write_tokens) as cacheWriteTokens,
+         sum(case when cost_usd is null then 0 else cast(cost_usd as real) end) as costSum,
+         sum(case when cost_usd is null then 0 else 1 end) as costCount
+       from usage_hourly where hour >= ? group by user_id`,
+    )
+    .all(hour) as UsageSum[];
+  for (const row of usageRows) usage.set(row.id, row);
+  const anomalyByMachine = machineAnomalyIndex(db, now);
+  return people
+    .map((person) => {
+      const counts = activeByUser.get(person.userId) ?? new Map<string, number>();
+      const waitingApprovalCount = counts.get("waiting_approval") ?? 0;
+      const waitingInputCount = counts.get("waiting_input") ?? 0;
+      const waitingTakeoverCount = counts.get("waiting_takeover") ?? 0;
+      const runningCount = counts.get("running") ?? 0;
+      const queuedCount = counts.get("queued") ?? 0;
+      let activity: ClusterMember["activity"] = "idle";
+      for (const state of ACTIVITY_PRIORITY) {
+        if ((counts.get(state) ?? 0) > 0) {
+          activity = state;
+          break;
+        }
+      }
+      const machineState = person.machineState && person.machineState !== "deleted" ? person.machineState : person.machineState === "deleted" ? "deleted" : null;
+      const machineAnomalies = person.machineId && machineState !== "deleted" && machineState !== null ? anomalyByMachine.get(person.machineId) ?? [] : [];
+      const failedTasks = failed.get(person.userId) ?? 0;
+      const budgetExceededCount = budgetHits.get(person.userId) ?? 0;
+      const stuckReasons = [
+        ...machineAnomalies,
+        ...(waitingApprovalCount > 0 ? ["waiting_approval"] : []),
+        ...(waitingInputCount > 0 ? ["waiting_input"] : []),
+        ...(waitingTakeoverCount > 0 ? ["waiting_takeover"] : []),
+        ...(failedTasks > 0 ? ["failed"] : []),
+        ...(budgetExceededCount > 0 ? ["budget"] : []),
+      ];
+      const spent = usage.get(person.userId);
+      const inputTokens = Number(spent?.inputTokens ?? 0);
+      const outputTokens = Number(spent?.outputTokens ?? 0);
+      const cacheReadTokens = Number(spent?.cacheReadTokens ?? 0);
+      const cacheWriteTokens = Number(spent?.cacheWriteTokens ?? 0);
+      return {
+        userId: person.userId,
+        email: person.email,
+        name: person.name,
+        machineId: machineState === null ? null : person.machineId,
+        machineState,
+        machineAnomalies,
+        lastHeartbeatAt: person.lastHeartbeatAt,
+        botCount: botCounts.get(person.userId) ?? 0,
+        activity,
+        waitingApprovalCount,
+        waitingInputCount,
+        waitingTakeoverCount,
+        runningCount,
+        queuedCount,
+        failedTasks,
+        budgetExceededCount,
+        stuck: stuckReasons.length > 0,
+        stuckReasons,
+        requests: Number(spent?.requests ?? 0),
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        cacheWriteTokens,
+        totalTokens: inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens,
+        costUsd: spent && Number(spent.costCount) > 0 ? Number(spent.costSum) : null,
+        taskTokenBudget: person.taskTokenBudget !== null ? person.taskTokenBudget : globalBudget ?? envTaskTokenBudget ?? null,
+  };
+    })
+    .sort((left, right) => left.email.localeCompare(right.email));
+}
+
+interface UsageSum {
+  id: string;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  costSum: number;
+  costCount: number;
+}
+
+function countBy(db: AppDatabase, sqlText: string, arg?: string): Map<string, number> {
+  const rows = (arg === undefined ? db.$client.prepare(sqlText).all() : db.$client.prepare(sqlText).all(arg)) as Array<{ id: string; n: number }>;
+  return new Map(rows.map((row) => [row.id, Number(row.n)]));
+}
+
+function machineAnomalyIndex(db: AppDatabase, now: Date): Map<string, Array<"heartbeat" | "disk" | "error">> {
+  const found = new Map<string, Array<"heartbeat" | "disk" | "error">>();
+  const push = (machineId: string, kind: "heartbeat" | "disk" | "error") => {
+    const list = found.get(machineId) ?? [];
+    list.push(kind);
+    found.set(machineId, list);
+  };
+  for (const machine of db.select().from(machines).all()) {
+    if (machine.state === "error") push(machine.id, "error");
+    if (machine.state === "running") {
+      const beat = machine.lastHeartbeatAt ? Date.parse(machine.lastHeartbeatAt) : Number.NaN;
+      if (!Number.isFinite(beat) || now.getTime() - beat > 3 * 60 * 1000) push(machine.id, "heartbeat");
+    }
+  }
+  const latest = db.$client
+    .prepare(
+      `select s.machine_id as machineId, s.disk_mb as diskMb, m.spec_json as specJson
+       from machine_samples s
+       join machines m on m.id = s.machine_id
+       where s.ts = (select max(ts) from machine_samples where machine_id = s.machine_id)`,
+    )
+    .all() as Array<{ machineId: string; diskMb: number; specJson: string }>;
+  for (const row of latest) {
+    const spec = parseSpec(row.specJson);
+    if (spec && row.diskMb > spec.diskGb * 1024 * 0.9) push(row.machineId, "disk");
+  }
+  return found;
 }
 
 export function metricsSnapshot(db: AppDatabase, now: Date): {

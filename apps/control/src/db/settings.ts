@@ -85,6 +85,15 @@ export interface BotTemplate {
   defaultModel: string;
   initialMemories: string[];
   welcome: string;
+  spec?: { cpu: number; memMb: number; diskGb: number };
+  maxBots?: number;
+  maxConcurrentTasks?: number;
+  maxRoutines?: number;
+  /** 0 表示开通时写入不限制。缺省表示不覆盖全局。 */
+  taskTokenBudget?: number | null;
+  taskMaxSteps?: number | null;
+  taskMaxDurationSec?: number | null;
+  preinstalledAppIds?: string[];
 }
 
 export const GENERAL_TEMPLATE: BotTemplate = {
@@ -223,9 +232,58 @@ function parseTemplates(value: unknown): BotTemplate[] {
         ? record.initialMemories.filter((memory): memory is string => typeof memory === "string")
         : [],
       welcome: typeof record.welcome === "string" ? record.welcome : `你好，我是${record.name}。`,
+      ...optionalTemplateDefaults(record),
     });
   }
   return templates;
+}
+
+function optionalTemplateDefaults(record: Partial<BotTemplate>): Partial<BotTemplate> {
+  const extra: Partial<BotTemplate> = {};
+  const spec = optionalSpec(record.spec);
+  if (spec) extra.spec = spec;
+  const maxBots = optionalCount(record.maxBots);
+  if (maxBots !== undefined) extra.maxBots = maxBots;
+  const maxConcurrentTasks = optionalCount(record.maxConcurrentTasks);
+  if (maxConcurrentTasks !== undefined) extra.maxConcurrentTasks = maxConcurrentTasks;
+  const maxRoutines = optionalCount(record.maxRoutines);
+  if (maxRoutines !== undefined) extra.maxRoutines = maxRoutines;
+  const taskTokenBudget = optionalCount(record.taskTokenBudget);
+  if (taskTokenBudget !== undefined) extra.taskTokenBudget = taskTokenBudget;
+  const taskMaxSteps = optionalCount(record.taskMaxSteps);
+  if (taskMaxSteps !== undefined) extra.taskMaxSteps = taskMaxSteps;
+  const taskMaxDurationSec = optionalCount(record.taskMaxDurationSec);
+  if (taskMaxDurationSec !== undefined) extra.taskMaxDurationSec = taskMaxDurationSec;
+  const preinstalledAppIds = optionalAppIds(record.preinstalledAppIds);
+  if (preinstalledAppIds) extra.preinstalledAppIds = preinstalledAppIds;
+  return extra;
+}
+
+function optionalCount(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isInteger(value)) return undefined;
+  return value;
+}
+
+function optionalSpec(value: unknown): BotTemplate["spec"] | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const spec = value as { cpu?: unknown; memMb?: unknown; diskGb?: unknown };
+  if (typeof spec.cpu !== "number" || typeof spec.memMb !== "number" || typeof spec.diskGb !== "number") return undefined;
+  if (!Number.isFinite(spec.cpu) || !Number.isFinite(spec.memMb) || !Number.isFinite(spec.diskGb)) return undefined;
+  return { cpu: spec.cpu, memMb: spec.memMb, diskGb: spec.diskGb };
+}
+
+function optionalAppIds(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const id = item.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+  }
+  return ids.length > 0 ? ids : undefined;
 }
 
 function isPlatformPrompt(value: unknown): value is PlatformPrompt {

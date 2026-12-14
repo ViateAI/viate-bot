@@ -13,12 +13,16 @@ import { memoryRepository } from "../db/memories.js";
 import { quotaRepository, type QuotaDraft, type QuotaPatch } from "../db/quotas.js";
 import { settingsRepository, type BotTemplate } from "../db/settings.js";
 import { userRepository, type UserRecord } from "../db/users.js";
+import { apps } from "../db/schema.js";
+import { eq } from "drizzle-orm";
 import { ulid } from "../id.js";
 import { devSpec } from "../runtime.js";
 import type { MachineSpec } from "../machines/policy.js";
+import type { CatalogDeps } from "../apps/catalog.js";
 import type { CredentialProvider, Directory, ModelPolicy } from "../providers.js";
 import { adminScope, userScope, type AdminScope } from "../scope.js";
 import { normalizeEmail } from "../login.js";
+import { installPreinstalledApps, type PreinstallResult } from "./preinstall.js";
 
 export class AdminRejected extends Error {
   constructor(
@@ -74,6 +78,8 @@ export interface ProvisionInput {
   taskMaxSteps?: number | null;
   /** null 或省略表示不覆盖全局时长上限。 */
   taskMaxDurationSec?: number | null;
+  /** false 时不安装模板预装应用。缺省安装。 */
+  installApps?: boolean;
 }
 
 export interface ProvisionDeps {
@@ -87,6 +93,7 @@ export interface ProvisionDeps {
   waitHealthy: (userId: string) => Promise<void>;
   deleteMachine: (userId: string) => Promise<void>;
   now?: () => Date;
+  catalog?: CatalogDeps;
 }
 
 export async function provisionUser(deps: ProvisionDeps, scope: AdminScope, input: ProvisionInput) {
@@ -157,16 +164,16 @@ async function provisionLocked(
     if (deps.config.models.length > 0 && !deps.config.models.includes(model)) {
       throw new AdminRejected(`模型不在白名单内: ${model}`, 400);
     }
-    const spec = input.spec ?? devSpec;
+    const spec = input.spec ?? template.spec ?? devSpec;
     assertSpec(spec);
-    const taskTokenBudget = readTaskTokenBudget(input.taskTokenBudget);
-    const taskMaxSteps = readTaskLimit(input.taskMaxSteps, "步数上限");
-    const taskMaxDurationSec = readTaskLimit(input.taskMaxDurationSec, "时长上限");
+    const taskTokenBudget = readTaskTokenBudget(pickLimit(input.taskTokenBudget, template.taskTokenBudget));
+    const taskMaxSteps = readTaskLimit(pickLimit(input.taskMaxSteps, template.taskMaxSteps), "步数上限");
+    const taskMaxDurationSec = readTaskLimit(pickLimit(input.taskMaxDurationSec, template.taskMaxDurationSec), "时长上限");
     const quota: QuotaDraft = {
-      maxBots: positive(input.maxBots, deps.config.defaultMaxBots, "maxBots"),
+      maxBots: positive(pickCount(input.maxBots, template.maxBots), deps.config.defaultMaxBots, "maxBots"),
       spec,
-      maxConcurrentTasks: positive(input.maxConcurrentTasks, deps.config.defaultMaxConcurrentTasks, "maxConcurrentTasks"),
-      maxRoutines: nonNegative(input.maxRoutines, deps.config.defaultMaxRoutines, "maxRoutines"),
+      maxConcurrentTasks: positive(pickCount(input.maxConcurrentTasks, template.maxConcurrentTasks), deps.config.defaultMaxConcurrentTasks, "maxConcurrentTasks"),
+      maxRoutines: nonNegative(pickCount(input.maxRoutines, template.maxRoutines), deps.config.defaultMaxRoutines, "maxRoutines"),
       ...(taskTokenBudget === undefined ? {} : { taskTokenBudget }),
       ...(taskMaxSteps === undefined ? {} : { taskMaxSteps }),
       ...(taskMaxDurationSec === undefined ? {} : { taskMaxDurationSec }),
@@ -206,6 +213,7 @@ async function provisionLocked(
       writeWelcome(deps.db, user.id, bot.id, template, model, deps.now ?? (() => new Date()));
       audit.write(scope, auditAction, user.id, { botId: bot.id, templateId: template.id, ok: true });
     });
+    const appsInstalled = await installTemplateApps(deps, scope, user.id, template, input.installApps);
     return {
       userId: user.id,
       botId: bot.id,
@@ -219,6 +227,7 @@ async function provisionLocked(
         taskMaxSteps: quota.taskMaxSteps ?? null,
         taskMaxDurationSec: quota.taskMaxDurationSec ?? null,
       },
+      apps: appsInstalled,
     };
   } catch (error) {
     const rollbackErrors: string[] = [];
@@ -248,6 +257,170 @@ async function provisionLocked(
     if (rollbackErrors.length === 0 && (error instanceof AdminRejected || error instanceof BotRejected)) throw error;
     throw new AdminRejected(message, 503);
   }
+}
+
+async function installTemplateApps(
+  deps: ProvisionDeps,
+  scope: AdminScope,
+  userId: string,
+  template: BotTemplate,
+  installApps: boolean | undefined,
+): Promise<PreinstallResult[]> {
+  const ids = template.preinstalledAppIds ?? [];
+  if (installApps === false || ids.length === 0) return [];
+  if (!deps.catalog) return ids.map((appId) => ({ appId, status: "failed" as const, error: "installer_unavailable" }));
+  try {
+    return await installPreinstalledApps(deps.catalog, scope, userId, ids);
+  } catch {
+    return ids.map((appId) => ({ appId, status: "failed" as const, error: "install_failed" }));
+  }
+}
+
+export interface BatchTarget {
+  userId?: string;
+  subject?: string;
+  email?: string;
+  name?: string;
+}
+
+export interface BatchProvisionInput extends Omit<ProvisionInput, "userId" | "subject" | "email" | "name"> {
+  targets: BatchTarget[];
+}
+
+export interface BatchProvisionResult {
+  total: number;
+  succeeded: number;
+  skipped: number;
+  failed: number;
+  results: Array<{
+    target: BatchTarget;
+    status: "succeeded" | "skipped" | "failed";
+    userId?: string;
+    botId?: string;
+    email?: string;
+    error?: string;
+    apps?: PreinstallResult[];
+  }>;
+}
+
+const BATCH_LIMIT = 50;
+
+export async function provisionBatch(
+  deps: ProvisionDeps,
+  scope: AdminScope,
+  input: BatchProvisionInput,
+): Promise<BatchProvisionResult> {
+  const templateId = input.templateId.trim();
+  if (!templateId) throw new AdminRejected("需要模板", 400);
+  if (!Array.isArray(input.targets) || input.targets.length === 0) throw new AdminRejected("需要开通名单", 400);
+  if (input.targets.length > BATCH_LIMIT) throw new AdminRejected("单批最多 50 人", 400);
+  const template = settingsRepository(deps.db).templates().find((item) => item.id === templateId);
+  if (!template) throw new AdminRejected("找不到模板", 404);
+  const seen = new Set<string>();
+  const results: BatchProvisionResult["results"] = [];
+  let succeeded = 0;
+  let skipped = 0;
+  let failed = 0;
+  const shared = {
+    templateId,
+    ...(input.channelId !== undefined ? { channelId: input.channelId } : {}),
+    ...(input.model !== undefined ? { model: input.model } : {}),
+    ...(input.spec !== undefined ? { spec: input.spec } : {}),
+    ...(input.maxBots !== undefined ? { maxBots: input.maxBots } : {}),
+    ...(input.maxConcurrentTasks !== undefined ? { maxConcurrentTasks: input.maxConcurrentTasks } : {}),
+    ...(input.maxRoutines !== undefined ? { maxRoutines: input.maxRoutines } : {}),
+    ...(input.taskTokenBudget !== undefined ? { taskTokenBudget: input.taskTokenBudget } : {}),
+    ...(input.taskMaxSteps !== undefined ? { taskMaxSteps: input.taskMaxSteps } : {}),
+    ...(input.taskMaxDurationSec !== undefined ? { taskMaxDurationSec: input.taskMaxDurationSec } : {}),
+    installApps: input.installApps !== false,
+  };
+  for (const target of input.targets) {
+    const keys = batchTargetKeys(target);
+    if (keys.some((key) => seen.has(key))) {
+      skipped += 1;
+      results.push({ target, status: "skipped", ...(target.email ? { email: target.email } : {}), error: "重复" });
+      continue;
+    }
+    const identity = {
+      templateId,
+      ...(target.userId !== undefined ? { userId: target.userId } : {}),
+      ...(target.subject !== undefined ? { subject: target.subject } : {}),
+      ...(target.email !== undefined ? { email: target.email } : {}),
+      ...(target.name !== undefined ? { name: target.name } : {}),
+    };
+    try {
+      resolveUser(deps, identity);
+    } catch (error) {
+      failed += 1;
+      const message = error instanceof Error ? error.message : "开通失败";
+      results.push({
+        target,
+        status: "failed",
+        ...(target.userId ? { userId: target.userId } : {}),
+        ...(target.email ? { email: target.email } : {}),
+        error: message,
+      });
+      continue;
+    }
+    for (const key of keys) seen.add(key);
+    try {
+      const opened = await provisionUser(deps, scope, {
+        ...shared,
+        ...identity,
+      });
+      succeeded += 1;
+      results.push({
+        target,
+        status: "succeeded",
+        userId: opened.userId,
+        botId: opened.botId,
+        email: opened.email,
+        apps: opened.apps,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "开通失败";
+      const statusCode = error instanceof AdminRejected ? error.statusCode : 503;
+      const email = target.email;
+      if (statusCode === 409 && message === "已经开通") {
+        skipped += 1;
+        results.push({
+          target,
+          status: "skipped",
+          ...(target.userId ? { userId: target.userId } : {}),
+          ...(email ? { email } : {}),
+          error: message,
+        });
+      } else {
+        failed += 1;
+        results.push({
+          target,
+          status: "failed",
+          ...(target.userId ? { userId: target.userId } : {}),
+          ...(email ? { email } : {}),
+          error: message,
+        });
+      }
+    }
+  }
+  auditRepository(deps.db).write(scope, "user.provision_batch", templateId, {
+    templateId,
+    total: input.targets.length,
+    succeeded,
+    skipped,
+    failed,
+  });
+  return { total: input.targets.length, succeeded, skipped, failed, results };
+}
+
+function batchTargetKeys(target: BatchTarget): string[] {
+  const keys: string[] = [];
+  const userId = target.userId?.trim();
+  if (userId) keys.push(`id:${userId}`);
+  const subject = target.subject?.trim();
+  if (subject) keys.push(`sub:${subject}`);
+  const email = normalizeEmail(target.email ?? "");
+  if (email) keys.push(`email:${email}`);
+  return keys;
 }
 
 function resolveUser(deps: ProvisionDeps, input: ProvisionInput): UserRecord {
@@ -489,14 +662,22 @@ export interface TemplateInput {
   defaultModel?: string;
   initialMemories?: string[];
   welcome?: string;
+  spec?: MachineSpec | null;
+  maxBots?: number | null;
+  maxConcurrentTasks?: number | null;
+  maxRoutines?: number | null;
+  taskTokenBudget?: number | null;
+  taskMaxSteps?: number | null;
+  taskMaxDurationSec?: number | null;
+  preinstalledAppIds?: string[] | null;
 }
 
 export function createTemplate(db: AppDatabase, scope: AdminScope, input: TemplateInput): BotTemplate {
-  const template = normalizeTemplate(ulid(), input, true);
+  const template = normalizeTemplate(db, ulid(), input, true);
   const settings = settingsRepository(db);
   const next = [...settings.templates(), template];
   settings.saveTemplates(next);
-  auditRepository(db).write(scope, "template.create", template.id, { name: template.name });
+  auditRepository(db).write(scope, "template.create", template.id, templateAudit(template));
   return template;
 }
 
@@ -506,11 +687,11 @@ export function updateTemplate(db: AppDatabase, scope: AdminScope, id: string, i
   const index = current.findIndex((item) => item.id === id);
   const existing = current[index];
   if (!existing) throw new AdminRejected("找不到模板", 404);
-  const template = normalizeTemplate(id, { ...existing, ...input }, true);
+  const template = normalizeTemplate(db, id, { ...existing, ...input }, true);
   const next = current.slice();
   next[index] = template;
   settings.saveTemplates(next);
-  auditRepository(db).write(scope, "template.update", id, { name: template.name });
+  auditRepository(db).write(scope, "template.update", id, templateAudit(template));
   return template;
 }
 
@@ -522,7 +703,7 @@ export function deleteTemplate(db: AppDatabase, scope: AdminScope, id: string): 
   auditRepository(db).write(scope, "template.delete", id, {});
 }
 
-function normalizeTemplate(id: string, input: TemplateInput, requireName: boolean): BotTemplate {
+function normalizeTemplate(db: AppDatabase, id: string, input: TemplateInput, requireName: boolean): BotTemplate {
   const name = input.name?.trim() ?? "";
   if (requireName && !name) throw new AdminRejected("模板需要名字", 400);
   const memories = input.initialMemories ?? [];
@@ -531,6 +712,14 @@ function normalizeTemplate(id: string, input: TemplateInput, requireName: boolea
   }
   if (memories.length > 50) throw new AdminRejected("初始记忆最多 50 条", 400);
   if (memories.some((item) => [...item].length > 2000)) throw new AdminRejected("单条初始记忆最长 2000 字符", 400);
+  if (input.spec) assertSpec(input.spec);
+  const maxBots = optionalPositive(input.maxBots, "maxBots");
+  const maxConcurrentTasks = optionalPositive(input.maxConcurrentTasks, "maxConcurrentTasks");
+  const maxRoutines = optionalNonNegative(input.maxRoutines, "maxRoutines");
+  const taskTokenBudget = optionalNonNegative(input.taskTokenBudget, "taskTokenBudget");
+  const taskMaxSteps = optionalNonNegative(input.taskMaxSteps, "步数上限");
+  const taskMaxDurationSec = optionalNonNegative(input.taskMaxDurationSec, "时长上限");
+  const preinstalledAppIds = normalizePreinstalledApps(db, input.preinstalledAppIds);
   return {
     id,
     name,
@@ -539,7 +728,70 @@ function normalizeTemplate(id: string, input: TemplateInput, requireName: boolea
     defaultModel: input.defaultModel?.trim() ?? "",
     initialMemories: memories,
     welcome: input.welcome?.trim() || `你好，我是${name}。`,
+    ...(input.spec ? { spec: input.spec } : {}),
+    ...(maxBots !== undefined ? { maxBots } : {}),
+    ...(maxConcurrentTasks !== undefined ? { maxConcurrentTasks } : {}),
+    ...(maxRoutines !== undefined ? { maxRoutines } : {}),
+    ...(taskTokenBudget !== undefined ? { taskTokenBudget } : {}),
+    ...(taskMaxSteps !== undefined ? { taskMaxSteps } : {}),
+    ...(taskMaxDurationSec !== undefined ? { taskMaxDurationSec } : {}),
+    ...(preinstalledAppIds ? { preinstalledAppIds } : {}),
   };
+}
+
+function templateAudit(template: BotTemplate): Record<string, unknown> {
+  return {
+    name: template.name,
+    ...(template.spec ? { spec: template.spec } : {}),
+    ...(template.maxBots !== undefined ? { maxBots: template.maxBots } : {}),
+    ...(template.maxConcurrentTasks !== undefined ? { maxConcurrentTasks: template.maxConcurrentTasks } : {}),
+    ...(template.maxRoutines !== undefined ? { maxRoutines: template.maxRoutines } : {}),
+    ...(template.taskTokenBudget !== undefined ? { taskTokenBudget: template.taskTokenBudget } : {}),
+    ...(template.taskMaxSteps !== undefined ? { taskMaxSteps: template.taskMaxSteps } : {}),
+    ...(template.taskMaxDurationSec !== undefined ? { taskMaxDurationSec: template.taskMaxDurationSec } : {}),
+    ...(template.preinstalledAppIds ? { preinstalledAppIds: template.preinstalledAppIds } : {}),
+  };
+}
+
+function normalizePreinstalledApps(db: AppDatabase, value: string[] | null | undefined): string[] | undefined {
+  if (value == null) return undefined;
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of value) {
+    if (typeof raw !== "string") throw new AdminRejected("预装应用必须是字符串列表", 400);
+    const id = raw.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+  }
+  if (ids.length === 0) return undefined;
+  if (ids.length > 20) throw new AdminRejected("预装应用最多 20 个", 400);
+  for (const id of ids) {
+    const app = db.select().from(apps).where(eq(apps.id, id)).get();
+    if (!app) throw new AdminRejected("预装应用不存在", 400);
+    if (app.source === "user") throw new AdminRejected("预装应用必须是目录应用", 400);
+  }
+  return ids;
+}
+
+function optionalPositive(value: number | null | undefined, label: string): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!Number.isInteger(value) || value < 1) throw new AdminRejected(`${label} 必须是正整数`, 400);
+  return value;
+}
+
+function optionalNonNegative(value: number | null | undefined, label: string): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!Number.isInteger(value) || value < 0) throw new AdminRejected(`${label}必须是非负整数`, 400);
+  return value;
+}
+
+function pickCount(explicit: number | undefined, fromTemplate: number | undefined): number | undefined {
+  return explicit !== undefined ? explicit : fromTemplate;
+}
+
+function pickLimit(explicit: number | null | undefined, fromTemplate: number | null | undefined): number | null | undefined {
+  return explicit !== undefined ? explicit : fromTemplate;
 }
 
 export function updateSettings(

@@ -33,6 +33,44 @@ interface Template {
   defaultModel: string;
   initialMemories: string[];
   welcome: string;
+  spec?: { cpu: number; memMb: number; diskGb: number } | null;
+  maxBots?: number | null;
+  maxConcurrentTasks?: number | null;
+  maxRoutines?: number | null;
+  taskTokenBudget?: number | null;
+  taskMaxSteps?: number | null;
+  taskMaxDurationSec?: number | null;
+  preinstalledAppIds?: string[] | null;
+}
+
+interface AdminCatalogApp {
+  id: string;
+  name: string;
+  source: string;
+  versions: Array<{ id: string; version: string; status: string; recommended: boolean }>;
+}
+
+interface InstalledAppResult {
+  appId: string;
+  status: string;
+  pushId?: string;
+  error?: string;
+}
+
+interface BatchResult {
+  total: number;
+  succeeded: number;
+  skipped: number;
+  failed: number;
+  results: Array<{
+    target: { userId?: string; subject?: string; email?: string; name?: string };
+    status: "succeeded" | "skipped" | "failed";
+    userId?: string;
+    botId?: string;
+    email?: string;
+    error?: string;
+    apps?: InstalledAppResult[];
+  }>;
 }
 
 interface AdminMachine {
@@ -55,6 +93,138 @@ function splitConfinePaths(text: string): string[] {
 }
 const alertClass = "ui-alert";
 const machineButton = "ui-btn-ghost min-h-8 px-2.5 text-xs";
+const defaultSpec = { cpu: 1, memMb: 1024, diskGb: 10 };
+
+function appInstallText(status: string): string {
+  if (status === "installed") return "已安装";
+  if (status === "skipped_retired") return "已跳过（下架）";
+  if (status === "failed") return "安装失败";
+  return status;
+}
+
+function appInstallTone(status: string): string {
+  if (status === "installed") return "text-ok";
+  if (status === "failed") return "text-danger";
+  return "text-muted";
+}
+
+function batchStatusText(status: string): string {
+  if (status === "succeeded") return "成功";
+  if (status === "skipped") return "跳过";
+  if (status === "failed") return "失败";
+  return status;
+}
+
+function batchStatusTone(status: string): string {
+  if (status === "succeeded") return "text-ok";
+  if (status === "failed") return "text-danger";
+  return "text-muted";
+}
+
+interface ProvisionNumbers {
+  maxBots: number;
+  maxConcurrentTasks: number;
+  maxRoutines: number;
+  taskTokenBudget: number | null;
+  taskMaxSteps: number | null;
+  taskMaxDurationSec: number | null;
+}
+
+interface ProvisionDraft {
+  templateId: string;
+  spec: { cpu: number; memMb: number; diskGb: number } | null;
+  maxBots: string | null;
+  maxConcurrentTasks: string | null;
+  maxRoutines: string | null;
+  taskTokenBudget: string | null;
+  taskMaxSteps: string | null;
+  taskMaxDurationSec: string | null;
+}
+
+/** 全部留空表示沿用所选模板。 */
+function emptyDraft(templateId: string): ProvisionDraft {
+  return {
+    templateId,
+    spec: null,
+    maxBots: null,
+    maxConcurrentTasks: null,
+    maxRoutines: null,
+    taskTokenBudget: null,
+    taskMaxSteps: null,
+    taskMaxDurationSec: null,
+  };
+}
+
+/** 空串表示沿用全局（发送 null），0 是有效值。 */
+function optionalLimit(text: string): number | null | undefined {
+  const value = text.trim();
+  if (value === "") return null;
+  if (!/^\d+$/.test(value)) return undefined;
+  return Number(value);
+}
+
+function readProvisionNumbers(values: {
+  maxBots: string;
+  maxConcurrentTasks: string;
+  maxRoutines: string;
+  taskTokenBudget: string;
+  taskMaxSteps: string;
+  taskMaxDurationSec: string;
+}): { numbers?: ProvisionNumbers; errors: Record<string, string> } {
+  const errors: Record<string, string> = {};
+  const bots = Number(values.maxBots);
+  const tasks = Number(values.maxConcurrentTasks);
+  const routines = Number(values.maxRoutines);
+  if (!values.maxBots.trim() || !Number.isInteger(bots) || bots < 1) errors.maxBots = "maxBots 必须是正整数";
+  if (!values.maxConcurrentTasks.trim() || !Number.isInteger(tasks) || tasks < 1) errors.maxConcurrentTasks = "maxConcurrentTasks 必须是正整数";
+  if (!values.maxRoutines.trim() || !Number.isInteger(routines) || routines < 0) errors.maxRoutines = "maxRoutines 必须是非负整数";
+  const budget = optionalLimit(values.taskTokenBudget);
+  if (budget === undefined) errors.taskTokenBudget = "token 预算必须是非负整数";
+  const steps = optionalLimit(values.taskMaxSteps);
+  if (steps === undefined) errors.taskMaxSteps = "步数上限必须是非负整数";
+  const duration = optionalLimit(values.taskMaxDurationSec);
+  if (duration === undefined) errors.taskMaxDurationSec = "时长上限必须是非负整数";
+  if (Object.keys(errors).length > 0) return { errors };
+  return {
+    errors,
+    numbers: {
+      maxBots: bots,
+      maxConcurrentTasks: tasks,
+      maxRoutines: routines,
+      taskTokenBudget: typeof budget === "number" ? budget : null,
+      taskMaxSteps: typeof steps === "number" ? steps : null,
+      taskMaxDurationSec: typeof duration === "number" ? duration : null,
+    },
+  };
+}
+
+function parseRoster(text: string): Array<{ email: string; name?: string }> {
+  const rows: Array<{ email: string; name?: string }> = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const comma = line.indexOf(",");
+    const email = (comma < 0 ? line : line.slice(0, comma)).trim();
+    const name = comma < 0 ? "" : line.slice(comma + 1).trim();
+    if (!email) continue;
+    rows.push(name ? { email, name } : { email });
+  }
+  return rows;
+}
+
+function installedApps(results: InstalledAppResult[] | undefined): ReactNode {
+  if (!results || results.length === 0) return null;
+  return (
+    <ul data-testid="provision-apps" className="grid gap-0.5 text-xs">
+      {results.map((item) => (
+        <li key={`${item.appId}-${item.status}`} data-testid="provision-app" className="min-w-0 [overflow-wrap:anywhere]">
+          {item.appId}：<span className={appInstallTone(item.status)}>{appInstallText(item.status)}</span>
+          {item.error ? <span className="text-danger"> · {item.error}</span> : null}
+        </li>
+      ))}
+    </ul>
+  );
+}
 
 export function AdminLayout() {
   const me = useQuery({ queryKey: ["me"], queryFn: () => api<Me>("/api/me") });
@@ -119,79 +289,88 @@ export function AdminUsers() {
   const [userId, setUserId] = useState("");
   const [email, setEmail] = useState("");
   const [channelId, setChannelId] = useState("");
-  const [spec, setSpec] = useState({ cpu: 1, memMb: 1024, diskGb: 10 });
   const [templateId, setTemplateId] = useState("general");
+  const [draft, setDraft] = useState<ProvisionDraft | null>(null);
   const [model, setModel] = useState<string | null>(null);
-  const [maxBots, setMaxBots] = useState<string | null>(null);
-  const [maxConcurrentTasks, setMaxConcurrentTasks] = useState<string | null>(null);
-  const [maxRoutines, setMaxRoutines] = useState<string | null>(null);
-  const [taskTokenBudget, setTaskTokenBudget] = useState("");
-  const [taskMaxSteps, setTaskMaxSteps] = useState("");
-  const [taskMaxDurationSec, setTaskMaxDurationSec] = useState("");
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+  const [installed, setInstalled] = useState<InstalledAppResult[]>([]);
+  const [batchTargets, setBatchTargets] = useState<string[]>([]);
+  const [batchRoster, setBatchRoster] = useState("");
+  const [batchResult, setBatchResult] = useState<BatchResult | null>(null);
+  const [batchMessage, setBatchMessage] = useState("");
+  const [batchError, setBatchError] = useState("");
   const defaults = settings.data?.provisionDefaults;
   const selectedTemplate = (templates.data?.templates ?? []).find((item) => item.id === templateId);
+  // 只有当前所选模板的草稿才生效。切换模板时未改过的字段回落到新模板；模板查询刷新时保留正在编辑的内容。
+  const active = draft && draft.templateId === templateId ? draft : null;
+  function patchDraft(patch: Partial<Omit<ProvisionDraft, "templateId">>) {
+    setDraft((current) => ({ ...(current && current.templateId === templateId ? current : emptyDraft(templateId)), ...patch, templateId }));
+  }
+  const specValue = active?.spec ?? selectedTemplate?.spec ?? defaultSpec;
+  const templateBots = selectedTemplate?.maxBots ?? null;
+  const templateTasks = selectedTemplate?.maxConcurrentTasks ?? null;
+  const templateRoutines = selectedTemplate?.maxRoutines ?? null;
+  const botsValue = active?.maxBots ?? (templateBots === null ? (defaults ? String(defaults.maxBots) : "") : String(templateBots));
+  const tasksValue = active?.maxConcurrentTasks ?? (templateTasks === null ? (defaults ? String(defaults.maxConcurrentTasks) : "") : String(templateTasks));
+  const routinesValue = active?.maxRoutines ?? (templateRoutines === null ? (defaults ? String(defaults.maxRoutines) : "") : String(templateRoutines));
+  const budgetValue = active?.taskTokenBudget ?? (selectedTemplate?.taskTokenBudget == null ? "" : String(selectedTemplate.taskTokenBudget));
+  const stepsValue = active?.taskMaxSteps ?? (selectedTemplate?.taskMaxSteps == null ? "" : String(selectedTemplate.taskMaxSteps));
+  const durationValue = active?.taskMaxDurationSec ?? (selectedTemplate?.taskMaxDurationSec == null ? "" : String(selectedTemplate.taskMaxDurationSec));
   const configuredModels = defaults?.models ?? [];
   const templateModel = selectedTemplate?.defaultModel.trim() ?? "";
   const defaultModel = configuredModels.length > 0
     ? (templateModel && configuredModels.includes(templateModel) ? templateModel : configuredModels[0] ?? "")
     : templateModel;
   const modelValue = model ?? defaultModel;
-  const botsValue = maxBots ?? (defaults ? String(defaults.maxBots) : "");
-  const tasksValue = maxConcurrentTasks ?? (defaults ? String(defaults.maxConcurrentTasks) : "");
-  const routinesValue = maxRoutines ?? (defaults ? String(defaults.maxRoutines) : "");
   const provision = useMutation({
     mutationFn: () => {
       const selected = users.data?.users.find((user) => (user.id ? `local:${user.id}` : `directory:${user.subject}`) === userId);
       if (!selected && !email.trim()) throw new Error("请选择用户或输入邮箱");
       const nextErrors: Record<string, string> = {};
-      const bots = Number(botsValue);
-      const tasks = Number(tasksValue);
-      const routines = Number(routinesValue);
-      if (!botsValue.trim() || !Number.isInteger(bots) || bots < 1) nextErrors.maxBots = "maxBots 必须是正整数";
-      if (!tasksValue.trim() || !Number.isInteger(tasks) || tasks < 1) nextErrors.maxConcurrentTasks = "maxConcurrentTasks 必须是正整数";
-      if (!routinesValue.trim() || !Number.isInteger(routines) || routines < 0) nextErrors.maxRoutines = "maxRoutines 必须是非负整数";
-      const budgetText = taskTokenBudget.trim();
-      const budget = budgetText === "" ? null : Number(budgetText);
-      if (budget !== null && (!Number.isInteger(budget) || budget < 0)) nextErrors.taskTokenBudget = "token 预算必须是非负整数";
-      const stepsText = taskMaxSteps.trim();
-      const steps = stepsText === "" ? null : Number(stepsText);
-      if (steps !== null && (!Number.isInteger(steps) || steps < 0)) nextErrors.taskMaxSteps = "步数上限必须是非负整数";
-      const durationText = taskMaxDurationSec.trim();
-      const duration = durationText === "" ? null : Number(durationText);
-      if (duration !== null && (!Number.isInteger(duration) || duration < 0)) nextErrors.taskMaxDurationSec = "时长上限必须是非负整数";
+      const read = readProvisionNumbers({
+        maxBots: botsValue,
+        maxConcurrentTasks: tasksValue,
+        maxRoutines: routinesValue,
+        taskTokenBudget: budgetValue,
+        taskMaxSteps: stepsValue,
+        taskMaxDurationSec: durationValue,
+      });
+      Object.assign(nextErrors, read.errors);
       if (!modelValue.trim()) nextErrors.model = "没有可用模型";
       else if (configuredModels.length > 0 && !configuredModels.includes(modelValue)) nextErrors.model = `模型不在白名单内: ${modelValue}`;
       setFieldErrors(nextErrors);
-      if (Object.keys(nextErrors).length > 0) throw new Error("请修正标出的字段");
-      return api("/api/admin/users/provision", {
+      if (!read.numbers || Object.keys(nextErrors).length > 0) throw new Error("请修正标出的字段");
+      const numbers = read.numbers;
+      return api<{ apps?: InstalledAppResult[] }>("/api/admin/users/provision", {
         method: "POST",
         body: JSON.stringify({
           ...(selected?.id ? { userId: selected.id } : {}),
           ...(selected?.subject ? { subject: selected.subject, email: selected.email, name: selected.name } : {}),
           ...(!selected ? { email: email.trim() } : {}),
           channelId: channelId.trim() || settings.data?.defaultChannel || undefined,
-          spec,
+          spec: specValue,
           templateId: templateId || "general",
           model: modelValue,
-          maxBots: bots,
-          maxConcurrentTasks: tasks,
-          maxRoutines: routines,
-          ...(budget === null ? {} : { taskTokenBudget: budget }),
-          ...(steps === null ? {} : { taskMaxSteps: steps }),
-          ...(duration === null ? {} : { taskMaxDurationSec: duration }),
+          maxBots: numbers.maxBots,
+          maxConcurrentTasks: numbers.maxConcurrentTasks,
+          maxRoutines: numbers.maxRoutines,
+          taskTokenBudget: numbers.taskTokenBudget,
+          taskMaxSteps: numbers.taskMaxSteps,
+          taskMaxDurationSec: numbers.taskMaxDurationSec,
         }),
       });
     },
-    onSuccess: async () => {
+    onSuccess: async (result) => {
       setMessage("已开通");
       setError("");
+      setInstalled(Array.isArray(result?.apps) ? result.apps : []);
       await queryClient.invalidateQueries({ queryKey: ["admin-users"] });
     },
     onError: (caught: Error) => {
       setMessage("");
+      setInstalled([]);
       setError(caught.message);
     },
   });
@@ -220,6 +399,61 @@ export function AdminUsers() {
       }),
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["admin-users"] });
+    },
+  });
+  const unprovisioned = (users.data?.users ?? []).filter((user) => !user.provisioned);
+  const userKey = (user: AdminUser) => (user.id ? `local:${user.id}` : `directory:${user.subject}`);
+  const batch = useMutation({
+    mutationFn: () => {
+      const nextErrors: Record<string, string> = {};
+      const read = readProvisionNumbers({
+        maxBots: botsValue,
+        maxConcurrentTasks: tasksValue,
+        maxRoutines: routinesValue,
+        taskTokenBudget: budgetValue,
+        taskMaxSteps: stepsValue,
+        taskMaxDurationSec: durationValue,
+      });
+      Object.assign(nextErrors, read.errors);
+      if (!modelValue.trim()) nextErrors.model = "没有可用模型";
+      else if (configuredModels.length > 0 && !configuredModels.includes(modelValue)) nextErrors.model = `模型不在白名单内: ${modelValue}`;
+      const targets: Array<{ userId?: string; subject?: string; email?: string; name?: string }> = unprovisioned
+        .filter((user) => batchTargets.includes(userKey(user)))
+        .map((user) => (user.id ? { userId: user.id } : { ...(user.subject ? { subject: user.subject } : {}), email: user.email, name: user.name }));
+      targets.push(...parseRoster(batchRoster));
+      if (targets.length === 0) nextErrors.targets = "请至少选择一个未开通用户或输入名单";
+      setFieldErrors(nextErrors);
+      if (!read.numbers || Object.keys(nextErrors).length > 0) throw new Error("请修正标出的字段");
+      const numbers = read.numbers;
+      const channel = channelId.trim() || settings.data?.defaultChannel || "";
+      return api<BatchResult>("/api/admin/users/provision-batch", {
+        method: "POST",
+        body: JSON.stringify({
+          templateId: templateId || "general",
+          ...(channel ? { channelId: channel } : {}),
+          model: modelValue,
+          spec: specValue,
+          maxBots: numbers.maxBots,
+          maxConcurrentTasks: numbers.maxConcurrentTasks,
+          maxRoutines: numbers.maxRoutines,
+          taskTokenBudget: numbers.taskTokenBudget,
+          taskMaxSteps: numbers.taskMaxSteps,
+          taskMaxDurationSec: numbers.taskMaxDurationSec,
+          installApps: true,
+          targets,
+        }),
+      });
+    },
+    onSuccess: async (result) => {
+      setBatchResult(result);
+      setBatchMessage(`共 ${result.total} 人：成功 ${result.succeeded}，跳过 ${result.skipped}，失败 ${result.failed}`);
+      setBatchError("");
+      await queryClient.invalidateQueries({ queryKey: ["admin-users"] });
+    },
+    onError: (caught: Error) => {
+      setBatchResult(null);
+      setBatchMessage("");
+      setBatchError(caught.message);
     },
   });
 
@@ -261,7 +495,16 @@ export function AdminUsers() {
         ) : null}
         <label className="grid min-w-0 gap-1 text-sm">
           模板
-          <select data-testid="provision-template" className={`${field} w-full min-w-0`} value={templateId} onChange={(event) => setTemplateId(event.target.value)}>
+          <select
+            data-testid="provision-template"
+            className={`${field} w-full min-w-0`}
+            value={templateId}
+            onChange={(event) => {
+              setTemplateId(event.target.value);
+              setDraft(null);
+              setModel(null);
+            }}
+          >
             {(templates.data?.templates ?? []).map((template) => (
               <option key={template.id} value={template.id}>
                 {template.name}
@@ -286,38 +529,38 @@ export function AdminUsers() {
         </label>
         <label className="grid gap-1 text-sm">
           bot 数
-          <input data-testid="provision-bots" className={field} value={botsValue} onChange={(event) => setMaxBots(event.target.value)} />
+          <input data-testid="provision-bots" className={field} value={botsValue} onChange={(event) => patchDraft({ maxBots: event.target.value })} />
           {fieldErrors.maxBots ? <span className="text-danger">{fieldErrors.maxBots}</span> : null}
         </label>
         <label className="grid gap-1 text-sm">
           并发任务
-          <input data-testid="provision-tasks" className={field} value={tasksValue} onChange={(event) => setMaxConcurrentTasks(event.target.value)} />
+          <input data-testid="provision-tasks" className={field} value={tasksValue} onChange={(event) => patchDraft({ maxConcurrentTasks: event.target.value })} />
           {fieldErrors.maxConcurrentTasks ? <span className="text-danger">{fieldErrors.maxConcurrentTasks}</span> : null}
         </label>
         <label className="grid gap-1 text-sm">
           定时任务
-          <input data-testid="provision-routines" className={field} value={routinesValue} onChange={(event) => setMaxRoutines(event.target.value)} />
+          <input data-testid="provision-routines" className={field} value={routinesValue} onChange={(event) => patchDraft({ maxRoutines: event.target.value })} />
           {fieldErrors.maxRoutines ? <span className="text-danger">{fieldErrors.maxRoutines}</span> : null}
         </label>
         <label className="grid gap-1 text-sm">
           单任务 token 预算（留空用全局值）
-          <input data-testid="provision-budget" className={field} value={taskTokenBudget} placeholder="沿用全局" onChange={(event) => setTaskTokenBudget(event.target.value)} />
+          <input data-testid="provision-budget" className={field} value={budgetValue} placeholder="沿用全局" onChange={(event) => patchDraft({ taskTokenBudget: event.target.value })} />
           {fieldErrors.taskTokenBudget ? <span className="text-danger">{fieldErrors.taskTokenBudget}</span> : null}
         </label>
         <label className="grid gap-1 text-sm">
           单任务步数上限（留空用全局值，0 表示不限制）
-          <input data-testid="provision-steps" className={field} value={taskMaxSteps} placeholder="沿用全局" onChange={(event) => setTaskMaxSteps(event.target.value)} />
+          <input data-testid="provision-steps" className={field} value={stepsValue} placeholder="沿用全局" onChange={(event) => patchDraft({ taskMaxSteps: event.target.value })} />
           {fieldErrors.taskMaxSteps ? <span className="text-danger">{fieldErrors.taskMaxSteps}</span> : null}
         </label>
         <label className="grid gap-1 text-sm">
           单任务时长上限秒（留空用全局值，0 表示不限制）
-          <input data-testid="provision-duration" className={field} value={taskMaxDurationSec} placeholder="沿用全局" onChange={(event) => setTaskMaxDurationSec(event.target.value)} />
+          <input data-testid="provision-duration" className={field} value={durationValue} placeholder="沿用全局" onChange={(event) => patchDraft({ taskMaxDurationSec: event.target.value })} />
           {fieldErrors.taskMaxDurationSec ? <span className="text-danger">{fieldErrors.taskMaxDurationSec}</span> : null}
         </label>
         {(["cpu", "memMb", "diskGb"] as const).map((key) => (
           <label key={key} className="grid gap-1 text-sm">
             {{ cpu: "CPU", memMb: "内存 MB", diskGb: "磁盘 GB" }[key]}
-            <input data-testid={`provision-${key}`} type="number" min={key === "cpu" ? 0.1 : 1} step={key === "cpu" ? 0.1 : 1} required className={field} value={spec[key]} onChange={(event) => setSpec({ ...spec, [key]: Number(event.target.value) })} />
+            <input data-testid={`provision-${key}`} type="number" min={key === "cpu" ? 0.1 : 1} step={key === "cpu" ? 0.1 : 1} required className={field} value={specValue[key]} onChange={(event) => patchDraft({ spec: { ...specValue, [key]: Number(event.target.value) } })} />
           </label>
         ))}
         <div className="flex items-end">
@@ -327,6 +570,68 @@ export function AdminUsers() {
         </div>
         {message ? <p data-testid="provision-result" className="self-end text-sm text-ok">{message}</p> : null}
         {error ? <p className="self-end text-sm text-danger">{error}</p> : null}
+        {installed.length > 0 ? <div className="self-start">{installedApps(installed)}</div> : null}
+      </form>
+      <form
+        id="batch"
+        data-testid="batch-form"
+        className="grid min-w-0 gap-3.5 rounded-xl border border-line bg-surface p-4"
+        onSubmit={(event) => {
+          event.preventDefault();
+          batch.mutate();
+        }}
+      >
+        <h2 className="text-sm font-semibold">批量开通</h2>
+        <p className="text-sm text-muted">使用上方所选模板、模型、渠道、规格与配额，并为每人预装模板里勾选的应用。</p>
+        {unprovisioned.length === 0 ? <p className="text-sm text-muted">没有未开通的用户</p> : (
+          <ul className="grid gap-1 text-sm sm:grid-cols-2">
+            {unprovisioned.map((user) => {
+              const key = userKey(user);
+              return (
+                <li key={key}>
+                  <label className="flex items-center gap-2">
+                    <input
+                      data-testid="batch-user"
+                      type="checkbox"
+                      value={key}
+                      checked={batchTargets.includes(key)}
+                      onChange={(event) => setBatchTargets((current) => (event.target.checked ? [...current, key] : current.filter((item) => item !== key)))}
+                    />
+                    <span className="min-w-0 [overflow-wrap:anywhere]">{user.email}</span>
+                  </label>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+        {settings.data?.integration !== "viate" ? (
+          <label className="grid gap-1 text-sm">
+            名单（每行 email 或 email,name）
+            <textarea data-testid="batch-roster" className={`${field} min-h-24`} placeholder={"ada@example.com\nbob@example.com, 鲍勃"} value={batchRoster} onChange={(event) => setBatchRoster(event.target.value)} />
+          </label>
+        ) : null}
+        <div className="flex flex-wrap items-center gap-3">
+          <button data-testid="batch-submit" className={button} type="submit" disabled={batch.isPending}>
+            批量开通
+          </button>
+          {fieldErrors.targets ? <p data-testid="batch-error" className="text-sm text-danger">{fieldErrors.targets}</p> : null}
+          {batchError ? <p role="alert" className={alertClass}>{batchError}</p> : null}
+        </div>
+        {batchMessage ? <p data-testid="batch-summary" className="text-sm text-ok">{batchMessage}</p> : null}
+        {batchResult && batchResult.results.length > 0 ? (
+          <ul data-testid="batch-result" className="grid gap-2 text-sm">
+            {batchResult.results.map((item, index) => (
+              <li key={`${item.email ?? item.target.email ?? item.target.userId ?? item.target.subject ?? index}`} data-testid="batch-row" className="grid gap-1 rounded-lg border border-line bg-canvas p-2">
+                <span className="min-w-0 font-medium [overflow-wrap:anywhere]">
+                  {item.email ?? item.target.email ?? item.target.subject ?? item.userId ?? item.target.userId ?? "未命名"}
+                </span>
+                <span className={batchStatusTone(item.status)}>{batchStatusText(item.status)}</span>
+                {item.error ? <span className="text-danger [overflow-wrap:anywhere]">{item.error}</span> : null}
+                {installedApps(item.apps)}
+              </li>
+            ))}
+          </ul>
+        ) : null}
       </form>
       {users.isPending ? <p className="text-sm text-muted">正在加载用户…</p> : null}
       {users.isError ? <p role="alert" className={alertClass}>{users.error.message}</p> : null}
@@ -536,18 +841,189 @@ function machineTone(state: string): string {
   return `${base} bg-hover text-muted`;
 }
 
+interface TemplateResourceDraft {
+  cpu: string;
+  memMb: string;
+  diskGb: string;
+  maxBots: string;
+  maxConcurrentTasks: string;
+  maxRoutines: string;
+  taskTokenBudget: string;
+  taskMaxSteps: string;
+  taskMaxDurationSec: string;
+  appIds: string[];
+}
+
+interface ParsedResource {
+  spec: { cpu: number; memMb: number; diskGb: number } | null;
+  maxBots: number | null;
+  maxConcurrentTasks: number | null;
+  maxRoutines: number | null;
+  taskTokenBudget: number | null;
+  taskMaxSteps: number | null;
+  taskMaxDurationSec: number | null;
+  appIds: string[];
+}
+
+function emptyResourceDraft(): TemplateResourceDraft {
+  return { cpu: "", memMb: "", diskGb: "", maxBots: "", maxConcurrentTasks: "", maxRoutines: "", taskTokenBudget: "", taskMaxSteps: "", taskMaxDurationSec: "", appIds: [] };
+}
+
+function resourceDraftFrom(template: Template): TemplateResourceDraft {
+  const text = (value: number | null | undefined) => (value === null || value === undefined ? "" : String(value));
+  return {
+    cpu: template.spec ? String(template.spec.cpu) : "",
+    memMb: template.spec ? String(template.spec.memMb) : "",
+    diskGb: template.spec ? String(template.spec.diskGb) : "",
+    maxBots: text(template.maxBots),
+    maxConcurrentTasks: text(template.maxConcurrentTasks),
+    maxRoutines: text(template.maxRoutines),
+    taskTokenBudget: text(template.taskTokenBudget),
+    taskMaxSteps: text(template.taskMaxSteps),
+    taskMaxDurationSec: text(template.taskMaxDurationSec),
+    appIds: template.preinstalledAppIds ?? [],
+  };
+}
+
+/** 解析模板资源字段。留空表示不设置（创建时省略，PATCH 时发送 null 清除）。 */
+function parseResource(draft: TemplateResourceDraft): { parsed?: ParsedResource; error?: string } {
+  const specFields = [draft.cpu, draft.memMb, draft.diskGb].map((text) => text.trim());
+  const filledSpec = specFields.filter((text) => text !== "").length;
+  if (filledSpec > 0 && filledSpec < specFields.length) return { error: "CPU、内存 MB、磁盘 GB 需要同时填写或全部留空" };
+  let spec: ParsedResource["spec"] = null;
+  if (filledSpec === specFields.length) {
+    const cpu = Number(draft.cpu.trim());
+    const memMb = Number(draft.memMb.trim());
+    const diskGb = Number(draft.diskGb.trim());
+    if (![cpu, memMb, diskGb].every((value) => Number.isFinite(value))) return { error: "CPU、内存、磁盘必须是数字" };
+    if (!(cpu > 0 && memMb > 0 && diskGb > 0)) return { error: "CPU、内存、磁盘必须是正数" };
+    spec = { cpu, memMb, diskGb };
+  }
+  const numberFields = [
+    ["maxBots", "bot 数上限", draft.maxBots],
+    ["maxConcurrentTasks", "并发任务上限", draft.maxConcurrentTasks],
+    ["maxRoutines", "定时任务上限", draft.maxRoutines],
+    ["taskTokenBudget", "单任务 token 预算", draft.taskTokenBudget],
+    ["taskMaxSteps", "单任务步数上限", draft.taskMaxSteps],
+    ["taskMaxDurationSec", "单任务时长上限秒", draft.taskMaxDurationSec],
+  ] as const;
+  const limits: Record<string, number | null> = {};
+  for (const [key, label, text] of numberFields) {
+    const value = text.trim();
+    if (value === "") {
+      limits[key] = null;
+      continue;
+    }
+    if (!/^\d+$/.test(value)) return { error: `${label}必须是非负整数` };
+    if ((key === "maxBots" || key === "maxConcurrentTasks") && Number(value) < 1) return { error: `${label}必须是正整数` };
+    limits[key] = Number(value);
+  }
+  return {
+    parsed: {
+      spec,
+      maxBots: limits.maxBots ?? null,
+      maxConcurrentTasks: limits.maxConcurrentTasks ?? null,
+      maxRoutines: limits.maxRoutines ?? null,
+      taskTokenBudget: limits.taskTokenBudget ?? null,
+      taskMaxSteps: limits.taskMaxSteps ?? null,
+      taskMaxDurationSec: limits.taskMaxDurationSec ?? null,
+      appIds: draft.appIds,
+    },
+  };
+}
+
+function limitText(value: number | null | undefined): string {
+  return value === null || value === undefined ? "默认" : String(value);
+}
+
+const templateNumberFields = [
+  { key: "cpu", label: "CPU", hint: "留空省略" },
+  { key: "memMb", label: "内存 MB", hint: "留空省略" },
+  { key: "diskGb", label: "磁盘 GB", hint: "留空省略" },
+  { key: "maxBots", label: "bot 数上限", hint: "留空沿用全局" },
+  { key: "maxConcurrentTasks", label: "并发任务上限", hint: "留空沿用全局" },
+  { key: "maxRoutines", label: "定时任务上限", hint: "留空沿用全局" },
+  { key: "taskTokenBudget", label: "单任务 token 预算", hint: "留空沿用全局，0 表示不限制" },
+  { key: "taskMaxSteps", label: "单任务步数上限", hint: "留空沿用全局，0 表示不限制" },
+  { key: "taskMaxDurationSec", label: "单任务时长上限秒", hint: "留空沿用全局，0 表示不限制" },
+] as const satisfies ReadonlyArray<{ key: Exclude<keyof TemplateResourceDraft, "appIds">; label: string; hint: string }>;
+
+function TemplateResourceFields({
+  draft,
+  onChange,
+  catalog,
+  prefix,
+}: {
+  draft: TemplateResourceDraft;
+  onChange: (next: TemplateResourceDraft) => void;
+  catalog: AdminCatalogApp[];
+  prefix: string;
+}) {
+  return (
+    <>
+      <div className="grid gap-3 md:grid-cols-3">
+        {templateNumberFields.map((item) => (
+          <label key={item.key} className="grid gap-1 text-sm">
+            {item.label}
+            <input
+              data-testid={`${prefix}-${item.key}`}
+              className={field}
+              inputMode="numeric"
+              placeholder={item.hint}
+              value={draft[item.key]}
+              onChange={(event) => onChange({ ...draft, [item.key]: event.target.value })}
+            />
+          </label>
+        ))}
+      </div>
+      <fieldset className="grid min-w-0 gap-2">
+        <legend className="text-sm">预装应用</legend>
+        {catalog.length === 0 ? (
+          <p className="text-sm text-muted">没有可预装的应用</p>
+        ) : (
+          <div className="grid gap-1 sm:grid-cols-2">
+            {catalog.map((app) => (
+              <label key={app.id} className="flex items-center gap-2 text-sm">
+                <input
+                  data-testid={`${prefix}-app`}
+                  type="checkbox"
+                  value={app.id}
+                  checked={draft.appIds.includes(app.id)}
+                  onChange={(event) => onChange({ ...draft, appIds: event.target.checked ? [...draft.appIds, app.id] : draft.appIds.filter((id) => id !== app.id) })}
+                />
+                <span className="min-w-0 [overflow-wrap:anywhere]">{app.name}</span>
+              </label>
+            ))}
+          </div>
+        )}
+      </fieldset>
+    </>
+  );
+}
+
 export function AdminTemplates() {
   const queryClient = useQueryClient();
   const templates = useQuery({ queryKey: ["admin-templates"], queryFn: () => api<{ templates: Template[] }>("/api/admin/templates") });
+  const apps = useQuery({ queryKey: ["admin-apps"], queryFn: () => api<{ apps: AdminCatalogApp[] }>("/api/admin/apps") });
+  const catalog = (apps.data?.apps ?? []).filter((app) => app.source !== "user");
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [instructions, setInstructions] = useState("");
   const [defaultModel, setDefaultModel] = useState("");
   const [welcome, setWelcome] = useState("");
   const [initialMemories, setInitialMemories] = useState("");
+  const [resource, setResource] = useState<TemplateResourceDraft>(emptyResourceDraft);
+  const [formError, setFormError] = useState("");
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editResource, setEditResource] = useState<TemplateResourceDraft>(emptyResourceDraft);
+  const [editError, setEditError] = useState("");
   const create = useMutation({
-    mutationFn: () =>
-      api("/api/admin/templates", {
+    mutationFn: () => {
+      const read = parseResource(resource);
+      if (!read.parsed) throw new Error(read.error ?? "模板资源字段有误");
+      const parsed = read.parsed;
+      setFormError("");
+      return api("/api/admin/templates", {
         method: "POST",
         body: JSON.stringify({
           name,
@@ -556,12 +1032,55 @@ export function AdminTemplates() {
           defaultModel,
           welcome,
           initialMemories: initialMemories.split("\n").map((line) => line.trim()).filter((line) => line.length > 0),
+          ...(parsed.spec ? { spec: parsed.spec } : {}),
+          ...(parsed.maxBots === null ? {} : { maxBots: parsed.maxBots }),
+          ...(parsed.maxConcurrentTasks === null ? {} : { maxConcurrentTasks: parsed.maxConcurrentTasks }),
+          ...(parsed.maxRoutines === null ? {} : { maxRoutines: parsed.maxRoutines }),
+          ...(parsed.taskTokenBudget === null ? {} : { taskTokenBudget: parsed.taskTokenBudget }),
+          ...(parsed.taskMaxSteps === null ? {} : { taskMaxSteps: parsed.taskMaxSteps }),
+          ...(parsed.taskMaxDurationSec === null ? {} : { taskMaxDurationSec: parsed.taskMaxDurationSec }),
+          ...(parsed.appIds.length === 0 ? {} : { preinstalledAppIds: parsed.appIds }),
         }),
-      }),
+      });
+    },
     onSuccess: async () => {
       setName("");
+      setDescription("");
+      setInstructions("");
+      setDefaultModel("");
+      setWelcome("");
+      setInitialMemories("");
+      setResource(emptyResourceDraft());
+      setFormError("");
       await queryClient.invalidateQueries({ queryKey: ["admin-templates"] });
     },
+    onError: (caught: Error) => setFormError(caught.message),
+  });
+  const save = useMutation({
+    mutationFn: (input: { id: string; resource: TemplateResourceDraft }) => {
+      const read = parseResource(input.resource);
+      if (!read.parsed) throw new Error(read.error ?? "模板资源字段有误");
+      const parsed = read.parsed;
+      return api(`/api/admin/templates/${input.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          spec: parsed.spec,
+          maxBots: parsed.maxBots,
+          maxConcurrentTasks: parsed.maxConcurrentTasks,
+          maxRoutines: parsed.maxRoutines,
+          taskTokenBudget: parsed.taskTokenBudget,
+          taskMaxSteps: parsed.taskMaxSteps,
+          taskMaxDurationSec: parsed.taskMaxDurationSec,
+          preinstalledAppIds: parsed.appIds.length === 0 ? null : parsed.appIds,
+        }),
+      });
+    },
+    onSuccess: async () => {
+      setEditingId(null);
+      setEditError("");
+      await queryClient.invalidateQueries({ queryKey: ["admin-templates"] });
+    },
+    onError: (caught: Error) => setEditError(caught.message),
   });
   const remove = useMutation({
     mutationFn: (id: string) => api(`/api/admin/templates/${id}`, { method: "DELETE" }),
@@ -578,6 +1097,7 @@ export function AdminTemplates() {
       <div className="grid max-w-3xl gap-6">
       {templates.isPending ? <p className="text-sm text-muted">正在加载模板…</p> : null}
       {templates.isError ? <p role="alert" className={alertClass}>{templates.error.message}</p> : null}
+      {apps.isError ? <p role="alert" className={alertClass}>{apps.error.message}</p> : null}
       {templates.data && templates.data.templates.length === 0 ? <p className="text-sm text-muted">没有模板</p> : null}
       <ul>
         {(templates.data?.templates ?? []).map((template) => (
@@ -585,9 +1105,48 @@ export function AdminTemplates() {
             <ScanRow
               tone="dark"
               subject={template.name}
-              meta={template.description}
-              actions={<button className="ui-btn-danger" type="button" onClick={() => remove.mutate(template.id)}>删除</button>}
+              meta={(
+                <span className="grid gap-0.5">
+                  {template.description ? <span>{template.description}</span> : null}
+                  <span>规格 {template.spec ? `${template.spec.cpu} CPU / ${template.spec.memMb} MB / ${template.spec.diskGb} GB` : "默认"} · 伙伴 {limitText(template.maxBots)} · 并发 {limitText(template.maxConcurrentTasks)} · 定时 {limitText(template.maxRoutines)}</span>
+                  <span>任务上限 token {limitText(template.taskTokenBudget)} · 步数 {limitText(template.taskMaxSteps)} · 时长秒 {limitText(template.taskMaxDurationSec)}</span>
+                  <span>应用 {template.preinstalledAppIds && template.preinstalledAppIds.length > 0 ? template.preinstalledAppIds.join("、") : "无"}</span>
+                </span>
+              )}
+              actions={<>
+                <button
+                  data-testid="template-edit"
+                  className={machineButton}
+                  type="button"
+                  onClick={() => {
+                    setEditingId(template.id);
+                    setEditResource(resourceDraftFrom(template));
+                    setEditError("");
+                  }}
+                >
+                  编辑
+                </button>
+                <button className="ui-btn-danger" type="button" onClick={() => remove.mutate(template.id)}>删除</button>
+              </>}
             />
+            {editingId === template.id ? (
+              <form
+                data-testid="template-edit-form"
+                className="mb-3 grid gap-3 rounded-xl border border-line bg-canvas p-4"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  save.mutate({ id: template.id, resource: editResource });
+                }}
+              >
+                <p className="text-sm text-muted">留空的数字会清除该模板设置，改为沿用全局。</p>
+                <TemplateResourceFields draft={editResource} onChange={setEditResource} catalog={catalog} prefix="template-edit" />
+                <div className="flex flex-wrap gap-2">
+                  <button data-testid="template-edit-save" className={button} type="submit" disabled={save.isPending}>保存</button>
+                  <button className={machineButton} type="button" onClick={() => setEditingId(null)}>取消</button>
+                </div>
+                {editError ? <p role="alert" className={alertClass}>{editError}</p> : null}
+              </form>
+            ) : null}
           </li>
         ))}
       </ul>
@@ -604,7 +1163,9 @@ export function AdminTemplates() {
         <label className="grid gap-1 text-sm">默认模型 <input className={field} value={defaultModel} onChange={(event) => setDefaultModel(event.target.value)} /></label>
         <label className="grid gap-1 text-sm">欢迎消息 <input className={field} value={welcome} onChange={(event) => setWelcome(event.target.value)} /></label>
         <label className="grid gap-1 text-sm">初始记忆 <textarea className={field} placeholder="一行一条" value={initialMemories} onChange={(event) => setInitialMemories(event.target.value)} /></label>
-        <button className={button} type="submit">添加模板</button>
+        <TemplateResourceFields draft={resource} onChange={setResource} catalog={catalog} prefix="template" />
+        <button className={button} type="submit" disabled={create.isPending}>添加模板</button>
+        {formError ? <p role="alert" className={alertClass}>{formError}</p> : null}
       </form>
       </div>
     </div>

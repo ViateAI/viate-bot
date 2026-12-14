@@ -227,6 +227,12 @@ export function buildApp(ctx: ControlContext, options: AppOptions = {}) {
     deleteMachine: options.deleteMachine ?? ((userId) => deleteCreatedMachine(db, driver, userId)),
     machineControl: options.machineControl ?? dockerMachineControl(ctx),
     now,
+    catalog: {
+      db,
+      key,
+      dataDir: config.dataDir,
+      installer: catalogInstaller,
+    },
   });
   registerWebsocket(app, { db, key, config, runtime, hub, now });
   const prepare =
@@ -259,7 +265,7 @@ export function buildApp(ctx: ControlContext, options: AppOptions = {}) {
     disconnectScreens = registerScreenGateway(app, screen);
     registerScreenRoutes(app, screen);
   });
-  registerOpsRoutes(app, { db, now, metricsToken: config.metricsToken });
+  registerOpsRoutes(app, { db, now, metricsToken: config.metricsToken, taskTokenBudget: config.taskTokenBudget });
   registerApprovalRoutes(app, {
     db,
     gate: chat.approvalGate,
