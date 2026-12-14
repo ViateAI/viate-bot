@@ -13,8 +13,19 @@ export function registerNotificationRoutes(app: FastifyInstance, deps: { db: App
   app.get("/api/notifications", async (request, reply) => {
     const session = authenticated.get(request);
     if (!session) return reply.code(401).send({ error: "未登录" });
-    const notifications = deps.db.$client.prepare("select id,bot_id as botId,task_id as taskId,kind,created_at as createdAt from notifications where user_id=? and read_at is null order by created_at desc").all(session.user.id);
+    const notifications = deps.db.$client.prepare(
+      `select n.id, n.bot_id as botId, n.task_id as taskId, n.kind, n.created_at as createdAt,
+              n.routine_id as routineId, n.summary, t.conversation_id as conversationId
+       from notifications n left join tasks t on t.id=n.task_id
+       where n.user_id=? and n.read_at is null order by n.created_at desc`,
+    ).all(session.user.id);
     return { notifications };
+  });
+  app.post("/api/notifications/read-all", async (request, reply) => {
+    const session = authenticated.get(request);
+    if (!session) return reply.code(401).send({ error: "未登录" });
+    deps.db.$client.prepare("update notifications set read_at=coalesce(read_at,?) where user_id=? and read_at is null").run(new Date().toISOString(), session.user.id);
+    return { ok: true };
   });
   app.post<{ Params: { id: string } }>("/api/notifications/:id/read", async (request, reply) => {
     const session = authenticated.get(request);

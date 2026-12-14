@@ -19,6 +19,9 @@ export function renderMetrics(snapshot: {
   tasksSucceeded: number;
   tasksFailed: number;
   approvalsPending: number;
+  routineLoopAgeSeconds: number;
+  routineOverdue: number;
+  routineAlertsUnread: number;
 }): string {
   return [
     "# HELP viate_bot_machines_running Machines whose desired state is running.",
@@ -33,6 +36,15 @@ export function renderMetrics(snapshot: {
     "# HELP viate_bot_approvals_pending Approvals still waiting.",
     "# TYPE viate_bot_approvals_pending gauge",
     `viate_bot_approvals_pending ${snapshot.approvalsPending}`,
+    "# HELP viate_bot_routine_loop_age_seconds Seconds since the routine scheduler last finished a pass. -1 means it has not run.",
+    "# TYPE viate_bot_routine_loop_age_seconds gauge",
+    `viate_bot_routine_loop_age_seconds ${snapshot.routineLoopAgeSeconds}`,
+    "# HELP viate_bot_routine_overdue Enabled routines still due past the on-time window.",
+    "# TYPE viate_bot_routine_overdue gauge",
+    `viate_bot_routine_overdue ${snapshot.routineOverdue}`,
+    "# HELP viate_bot_routine_alerts_unread Unread routine alert notifications.",
+    "# TYPE viate_bot_routine_alerts_unread gauge",
+    `viate_bot_routine_alerts_unread ${snapshot.routineAlertsUnread}`,
     "",
   ].join("\n");
 }
@@ -102,6 +114,9 @@ export function metricsSnapshot(db: AppDatabase, now: Date): {
   tasksSucceeded: number;
   tasksFailed: number;
   approvalsPending: number;
+  routineLoopAgeSeconds: number;
+  routineOverdue: number;
+  routineAlertsUnread: number;
 } {
   const dayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())).toISOString();
   const running = db.select({ n: sql<number>`count(*)` }).from(machines).where(eq(machines.state, "running")).get();
@@ -116,11 +131,26 @@ export function metricsSnapshot(db: AppDatabase, now: Date): {
     .where(and(gte(tasks.startedAt, dayStart), eq(tasks.state, "failed")))
     .get();
   const pending = db.$client.prepare("select count(*) as n from approvals where state = 'pending'").get() as { n: number } | undefined;
+  const seen = db.$client.prepare("select value_json as value from settings where key='routine_loop_seen_at'").get() as { value: string } | undefined;
+  let routineLoopAgeSeconds = -1;
+  if (seen) {
+    try {
+      const parsed = JSON.parse(seen.value) as unknown;
+      const at = typeof parsed === "string" ? Date.parse(parsed) : Number.NaN;
+      if (Number.isFinite(at)) routineLoopAgeSeconds = Math.max(0, Math.floor((now.getTime() - at) / 1000));
+    } catch { /* missing heartbeat stays -1 */ }
+  }
+  const cutoff = new Date(now.getTime() - 2 * 60 * 1000).toISOString();
+  const overdue = db.$client.prepare("select count(*) as n from routines where state='active' and enabled=1 and next_run_at is not null and next_run_at<?").get(cutoff) as { n: number };
+  const unread = db.$client.prepare("select count(*) as n from notifications where read_at is null and kind in ('routine_missed','routine_failed','routine_stuck','routine_watchdog')").get() as { n: number };
   return {
     machinesRunning: Number(running?.n ?? 0),
     tasksSucceeded: Number(succeeded?.n ?? 0),
     tasksFailed: Number(failed?.n ?? 0),
     approvalsPending: Number(pending?.n ?? 0),
+    routineLoopAgeSeconds,
+    routineOverdue: Number(overdue?.n ?? 0),
+    routineAlertsUnread: Number(unread?.n ?? 0),
   };
 }
 

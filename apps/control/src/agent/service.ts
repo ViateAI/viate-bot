@@ -32,6 +32,8 @@ import { revokeTaskGrants } from "../approvals/task-grants.js";
 import { notifyTaskSettled } from "../notify/index.js";
 import { emitOps, opsMinutes } from "../ops/rollup.js";
 import { routineService } from "../routines/service.js";
+import { noteRoutineSettled, noteRoutineStarted } from "../routines/ledger.js";
+import { webhookTaskText } from "../webhooks/text.js";
 import { routineTools } from "./routine-tools.js";
 import { applyCompaction, COMPACT_STEP_LABEL, relayWithOverflowRetry } from "./compact.js";
 import { LENGTH_CONTINUE_TEXT, LENGTH_FAIL, TRUNCATED_TOOL_TEXT, lengthAction, terminalOutcome } from "./length.js";
@@ -276,6 +278,14 @@ function storeTerminal(
     const task = chat.findTask(scope, taskId);
     if (!task || task.endedAt !== null) return undefined;
     chat.updateTask(scope, taskId, { ...patch, state, error, endedAt: now.toISOString() });
+    if (task.trigger === "routine") {
+      noteRoutineSettled(db, taskId, {
+        state,
+        error,
+        endedAt: now.toISOString(),
+        usageJson: patch?.usageJson !== undefined ? patch.usageJson : task.usageJson,
+      });
+    }
     revokeTaskGrants(db, taskId, "task_ended", now);
     const reply = task.trigger === "bot_message"
       ? recordTerminalReply(db, { taskId, userId: scope.userId, botId: task.botId, state, error, now })
@@ -489,6 +499,27 @@ export function createChatService(deps: ChatServiceDeps) {
       });
       if (!task) throw new ChatError("找不到 bot", 404);
       persistUser(scope, conversation.id, userMessage(input.prompt, now()), task.id);
+      queue.push({ id: task.id, botId: bot.id, userId: input.userId, conversationId: conversation.id });
+      remember(input.userId);
+      publishTask(input.userId, conversation.id, task.id);
+      pump();
+      return task.id;
+    },
+    enqueueWebhook(input: { userId: string; botId: string; name: string; template: string; payload: string }): string {
+      if (deletingBots.has(input.botId)) throw new ChatError("找不到 bot", 404);
+      const scope = userScope(input.userId);
+      const bot = botRepository(deps.db).findById(scope, input.botId);
+      if (!bot) throw new ChatError("找不到 bot", 404);
+      const text = webhookTaskText(input.template, input.payload, input.name);
+      const conversation = resolveConversation(scope, bot, undefined, input.template);
+      const task = chat.insertTask(scope, {
+        id: ulid(),
+        botId: bot.id,
+        conversationId: conversation.id,
+        trigger: "webhook",
+      });
+      if (!task) throw new ChatError("找不到 bot", 404);
+      persistUser(scope, conversation.id, userMessage(text, now()), task.id);
       queue.push({ id: task.id, botId: bot.id, userId: input.userId, conversationId: conversation.id });
       remember(input.userId);
       publishTask(input.userId, conversation.id, task.id);
@@ -860,7 +891,9 @@ export function createChatService(deps: ChatServiceDeps) {
       live.lengthContinuations = usage.lengthContinuations ?? 0;
       const tokenBudget = usage.tokenBudget ?? resolveTaskTokenBudget(deps.db, live.userId, deps.config.taskTokenBudget);
       const restored = restoreActive(typeof usage.activeMs === "number" && Number.isFinite(usage.activeMs) ? usage.activeMs : 0, now().getTime());
-      chat.updateTask(scope, live.id, { state: "running", startedAt: previous?.startedAt ?? now().toISOString(), error: null });
+      const startedAt = previous?.startedAt ?? now().toISOString();
+      chat.updateTask(scope, live.id, { state: "running", startedAt, error: null });
+      noteRoutineStarted(deps.db, live.id, startedAt);
       // 等机器期间到达的系统通知只留给下一次运行。用户发给当前任务的消息由 takeParkedMessages 补入。
       const contextRows = chat.listContextMessages(scope, live.conversationId) ?? [];
       const untilMessageId = chat.readSummary(scope, live.conversationId)?.untilMessageId;
@@ -1648,7 +1681,6 @@ export function createChatService(deps: ChatServiceDeps) {
       });
     }
     if (settled?.trigger === "routine" && (state === "succeeded" || state === "failed" || state === "cancelled" || state === "interrupted")) {
-      deps.db.$client.prepare("update routine_runs set state=? where task_id=? and state='claimed'").run(state === "succeeded" ? "succeeded" : "failed", live.id);
       const routine = deps.db.$client
         .prepare(
           `select routine_id as routineId from routine_runs

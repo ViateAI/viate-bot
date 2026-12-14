@@ -877,7 +877,7 @@ export function MessageItem({ message, previous, botName, avatarUrl, presence }:
           <BotExchangeCard message={message} text={text} />
         ) : (
         <li data-testid="system-notice" className="notice-card justify-self-start">
-          <p className="mb-1 text-xs font-medium">系统通知</p>
+          <p className="mb-1 text-xs font-medium">{message.notice.kind === "routine_digest" ? "晨间汇总" : "系统通知"}</p>
           <p className="whitespace-pre-wrap break-words">{text}</p>
         </li>
         )

@@ -144,6 +144,10 @@ describe("schema migration", () => {
       "uploads",
       "usage_hourly",
       "users",
+      "routine_alert_deliveries",
+      "routine_alert_settings",
+      "webhook_deliveries",
+      "webhooks",
     ].sort());
     expect(columnNames(db, "sessions")).toEqual(
       expect.arrayContaining(["idp_refresh_token_enc", "token_hash", "last_validated_at"]),
@@ -156,6 +160,11 @@ describe("schema migration", () => {
     expect(primaryKey(db, "usage_hourly")).toEqual(["bot_id", "user_id", "model", "hour"]);
     expect(columnNames(db, "usage_hourly")).toContain("cost_source");
     expect(columnNames(db, "routines")).toContain("state");
+    expect(columnNames(db, "routine_runs")).toEqual(expect.arrayContaining([
+      "started_at", "ended_at", "duration_ms", "tokens_used", "input_tokens", "output_tokens",
+      "cache_read_tokens", "cache_write_tokens", "token_budget",
+    ]));
+    expect(columnNames(db, "notifications")).toEqual(expect.arrayContaining(["routine_id", "routine_run_id", "summary"]));
     expect(columnNames(db, "approvals")).toEqual(expect.arrayContaining(["args_hash", "consumed_at"]));
     expect(columnNames(db, "app_versions")).toContain("recommended");
     expect(columnNames(db, "app_versions")).toEqual(expect.arrayContaining(["important_note", "important_at"]));

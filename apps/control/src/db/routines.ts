@@ -26,7 +26,7 @@ interface RunRow {
 export function routineRunRepository(db: AppDatabase) {
   const sql = db.$client;
   const query = `
-    select rr.state as state, rr.scheduled_at as scheduledAt, t.started_at as startedAt
+    select rr.state as state, rr.scheduled_at as scheduledAt, coalesce(rr.started_at, t.started_at) as startedAt
     from routine_runs rr
     join routines r on r.id = rr.routine_id
     join bots b on b.id = r.bot_id

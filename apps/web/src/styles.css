@@ -271,6 +271,29 @@ textarea::placeholder {
   flex: 1;
 }
 
+.notice-backdrop {
+  position: fixed;
+  z-index: 30;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  border: 0;
+  padding: 0;
+  background: transparent;
+}
+
+.notice-panel {
+  position: fixed;
+  z-index: 40;
+  top: 3.5rem;
+  bottom: auto;
+  left: 4.5rem;
+  right: auto;
+  width: min(20rem, calc(100vw - 5.5rem));
+  max-height: 70vh;
+}
+
 .me {
   position: relative;
 }
@@ -1497,6 +1520,18 @@ textarea::placeholder {
 
   .rail-spacer {
     display: none;
+  }
+
+  .notice-panel {
+    top: auto;
+    left: 0.5rem;
+    right: 0.5rem;
+    width: auto;
+    bottom: calc(56px + env(safe-area-inset-bottom) + 8px);
+  }
+
+  .notice-backdrop {
+    bottom: calc(56px + env(safe-area-inset-bottom));
   }
 
   .me-pop {

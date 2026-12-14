@@ -8,6 +8,7 @@ import { AUDIT_ACTIONS, M2_EVENTS } from "../m2/events.js";
 import { adminScope } from "../scope.js";
 import { ROUTINE_LOOP_SEEN_KEY, ROUTINE_ON_TIME_MS, slotCoveredByLoop } from "./punctuality.js";
 import { nextCron, parseCron } from "./cron.js";
+import { MISSED_DOWNTIME, MISSED_SLOT } from "./ledger.js";
 
 type Routine = { id: string; botId: string; userId: string; cron: string; timezone: string; prompt: string; enabled: number; state: string; nextRunAt: string | null; createdAt: string };
 export type RoutineWork = { routineId: string; runId: string; botId: string; userId: string; prompt: string; scheduledAt: string; missedCount: number };
@@ -63,7 +64,20 @@ export function routineService(db: AppDatabase) {
     },
     history(userId: string, id: string) {
       if (!find(userId, id)) throw new RoutineError("找不到定时任务", 404);
-      return sql.prepare("select id, task_id as taskId, scheduled_at as scheduledAt, state, error from routine_runs where routine_id=? order by scheduled_at desc").all(id);
+      return this.ledger(userId, id, 50);
+    },
+    ledger(userId: string, id: string, limit: number) {
+      if (!find(userId, id)) throw new RoutineError("找不到定时任务", 404);
+      const capped = Math.min(200, Math.max(1, Math.trunc(limit)));
+      return sql.prepare(
+        `select rr.id, rr.task_id as taskId, rr.scheduled_at as scheduledAt, rr.started_at as startedAt,
+                rr.ended_at as endedAt, rr.duration_ms as durationMs, rr.state, rr.error, rr.source,
+                rr.tokens_used as tokensUsed, rr.input_tokens as inputTokens, rr.output_tokens as outputTokens,
+                rr.cache_read_tokens as cacheReadTokens, rr.cache_write_tokens as cacheWriteTokens,
+                rr.token_budget as tokenBudget, t.state as taskState, t.conversation_id as conversationId
+         from routine_runs rr left join tasks t on t.id = rr.task_id
+         where rr.routine_id=? order by rr.scheduled_at desc limit ?`,
+      ).all(id, capped);
     },
     manual(userId: string, id: string, now = new Date()): RoutineWork {
       const row = find(userId, id);
@@ -128,7 +142,7 @@ export async function claimDue(db: AppDatabase, now: Date, deps: RoutineDeps): P
     const runId = ulid();
     const inserted = sql.transaction(() => {
       if (advance.run(next, row.id, row.nextRunAt).changes !== 1) return false;
-      for (const slot of earlier) insertRun.run(ulid(), row.id, slot, "missed", null);
+      for (const slot of earlier) insertRun.run(ulid(), row.id, slot, "missed", MISSED_SLOT);
       return insertRun.run(runId, row.id, latest, "claimed", null).changes === 1;
     })();
     if (!inserted) continue;
@@ -147,7 +161,7 @@ function readLoopSeen(db: AppDatabase): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-function dueSlots(cron: string, timezone: string, nextRunAt: string, now: Date): string[] {
+export function dueSlots(cron: string, timezone: string, nextRunAt: string, now: Date): string[] {
   const matches = parseCron(cron, timezone);
   const slots: string[] = [];
   let cursor = new Date(nextRunAt).getTime();
@@ -171,7 +185,7 @@ function closeUncovered(
     const scheduledMs = Date.parse(outstanding.scheduledAt);
     if (scheduledMs + ROUTINE_ON_TIME_MS < now.getTime()) {
       const covered = slotCoveredByLoop(seenAt, scheduledMs);
-      sql.prepare("update routine_runs set state=?, error=? where id=? and task_id is null").run(covered ? "skipped" : "missed", covered ? "上游不可用" : null, outstanding.id);
+      sql.prepare("update routine_runs set state=?, error=? where id=? and task_id is null").run(covered ? "skipped" : "missed", covered ? "上游不可用" : MISSED_DOWNTIME, outstanding.id);
     }
   }
   if (!row.enabled || !row.nextRunAt || row.nextRunAt > now.toISOString()) return;
@@ -184,7 +198,7 @@ function closeUncovered(
     if (advance.run(resume, row.id, row.nextRunAt).changes !== 1) return;
     for (const slot of closed) {
       const covered = slotCoveredByLoop(seenAt, Date.parse(slot));
-      insertRun.run(ulid(), row.id, slot, covered ? "skipped" : "missed", covered ? "上游不可用" : null);
+      insertRun.run(ulid(), row.id, slot, covered ? "skipped" : "missed", covered ? "上游不可用" : MISSED_DOWNTIME);
     }
   })();
 }

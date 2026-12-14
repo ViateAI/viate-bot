@@ -80,8 +80,8 @@ async function main(): Promise<void> {
   if (!idp.listening) await once(idp, "listening");
   const model = await startFakeModel(ports.model);
   const machine = await startFakeMachine(ports.machine, "token-e2e");
-  const control = spawn("pnpm", ["--filter", "@viate-bot/control", "exec", "tsx", "src/main.ts"], {
-    cwd: root,
+  const control = spawn(process.execPath, [join(root, "apps/control/node_modules/tsx/dist/cli.mjs"), "src/main.ts"], {
+    cwd: join(root, "apps/control"),
     detached: true,
     env: {
       ...process.env,
@@ -109,8 +109,8 @@ async function main(): Promise<void> {
     stdio: "inherit",
   });
   children.push(control);
-  const web = spawn("pnpm", ["--filter", "@viate-bot/web", "exec", "vite", "--host", "127.0.0.1", "--port", String(ports.web), "--strictPort"], {
-    cwd: root,
+  const web = spawn(process.execPath, [join(root, "apps/web/node_modules/vite/bin/vite.js"), "--host", "127.0.0.1", "--port", String(ports.web), "--strictPort"], {
+    cwd: join(root, "apps/web"),
     detached: true,
     env: { ...process.env, VITE_CONTROL_ORIGIN: `http://127.0.0.1:${ports.control}` },
     stdio: "inherit",

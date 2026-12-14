@@ -16,6 +16,7 @@ import { useTheme } from "./theme.js";
 import { workPageFrame } from "./work-layout.js";
 import { trapTabKey } from "./focus-trap.js";
 import { ShellUI } from "./shell-ui.js";
+import { NotificationsBell } from "./notifications.js";
 
 function useMobileDrawer(): boolean {
   return useSyncExternalStore(
@@ -365,6 +366,7 @@ function Rail({
           <ShieldIcon />
         </RailLink>
       ) : null}
+      {me ? <NotificationsBell /> : null}
       <span className="rail-spacer" />
       <button type="button" className="rail-btn" onClick={onToggleTheme}>
         {theme === "dark" ? <SunIcon /> : <MoonIcon />}

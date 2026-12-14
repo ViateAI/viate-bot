@@ -158,7 +158,7 @@ export function registerAuth(app: FastifyInstance, deps: AuthDeps): void {
 }
 
 function authExempt(path: string): boolean {
-  return path === "/auth/login" || path === "/auth/callback" || path === "/health" || path.startsWith("/dev/");
+  return path === "/auth/login" || path === "/auth/callback" || path === "/health" || path.startsWith("/dev/") || path === "/webhooks/:id";
 }
 
 function mutating(method: string): boolean {

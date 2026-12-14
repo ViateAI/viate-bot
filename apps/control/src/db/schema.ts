@@ -351,7 +351,89 @@ export const routineRuns = sqliteTable("routine_runs", {
   error: text("error"),
   /** schedule：调度产生；manual：用户手动运行，不进入按时率。 */
   source: text("source").notNull().default("schedule"),
+  startedAt: text("started_at"),
+  endedAt: text("ended_at"),
+  durationMs: integer("duration_ms"),
+  tokensUsed: integer("tokens_used"),
+  inputTokens: integer("input_tokens"),
+  outputTokens: integer("output_tokens"),
+  cacheReadTokens: integer("cache_read_tokens"),
+  cacheWriteTokens: integer("cache_write_tokens"),
+  tokenBudget: integer("token_budget"),
 });
+
+/** 用户级例行告警。没有行等于全部关闭。webhook_secret_enc 只留密文。 */
+export const routineAlertSettings = sqliteTable("routine_alert_settings", {
+  userId: text("user_id")
+    .primaryKey()
+    .references(() => users.id),
+  enabled: integer("enabled", { mode: "boolean" }).notNull().default(false),
+  consecutiveFailureThreshold: integer("consecutive_failure_threshold").notNull().default(2),
+  stuckMinutes: integer("stuck_minutes").notNull().default(30),
+  cooldownMinutes: integer("cooldown_minutes").notNull().default(30),
+  webhookEnabled: integer("webhook_enabled", { mode: "boolean" }).notNull().default(false),
+  webhookUrl: text("webhook_url"),
+  webhookSecretEnc: text("webhook_secret_enc"),
+  morningDigestEnabled: integer("morning_digest_enabled", { mode: "boolean" }).notNull().default(false),
+  morningDigestHour: integer("morning_digest_hour").notNull().default(8),
+  morningDigestTimezone: text("morning_digest_timezone").notNull().default("UTC"),
+  lastDeliveryError: text("last_delivery_error"),
+  updatedAt: text("updated_at").notNull(),
+});
+
+/** 同一用户对同一故障只告警一次，冷却到期后才允许再发。 */
+export const routineAlertDeliveries = sqliteTable(
+  "routine_alert_deliveries",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id),
+    dedupeKey: text("dedupe_key").notNull(),
+    kind: text("kind").notNull(),
+    routineId: text("routine_id").references(() => routines.id),
+    deliveredAt: text("delivered_at").notNull(),
+  },
+  (table) => [uniqueIndex("routine_alert_deliveries_user_key").on(table.userId, table.dedupeKey)],
+);
+
+export const webhooks = sqliteTable(
+  "webhooks",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id),
+    botId: text("bot_id")
+      .notNull()
+      .references(() => bots.id),
+    name: text("name").notNull(),
+    promptTemplate: text("prompt_template").notNull(),
+    secretEnc: text("secret_enc").notNull(),
+    enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+    lastTriggeredAt: text("last_triggered_at"),
+    deletedAt: text("deleted_at"),
+  },
+  (table) => [index("webhooks_bot_idx").on(table.botId, table.deletedAt)],
+);
+
+export const webhookDeliveries = sqliteTable(
+  "webhook_deliveries",
+  {
+    id: text("id").primaryKey(),
+    webhookId: text("webhook_id")
+      .notNull()
+      .references(() => webhooks.id),
+    dedupeKey: text("dedupe_key").notNull(),
+    taskId: text("task_id").references(() => tasks.id, { onDelete: "set null" }),
+    status: text("status").notNull(),
+    error: text("error"),
+    receivedAt: text("received_at").notNull(),
+  },
+  (table) => [uniqueIndex("webhook_deliveries_key").on(table.webhookId, table.dedupeKey)],
+);
 
 export const secrets = sqliteTable("secrets", {
   id: text("id").primaryKey(),
@@ -538,6 +620,9 @@ export const notifications = sqliteTable(
     kind: text("kind").notNull(),
     readAt: text("read_at"),
     createdAt: text("created_at").notNull(),
+    routineId: text("routine_id").references(() => routines.id),
+    routineRunId: text("routine_run_id").references(() => routineRuns.id),
+    summary: text("summary"),
   },
   (table) => [index("notifications_user_idx").on(table.userId, table.readAt)],
 );

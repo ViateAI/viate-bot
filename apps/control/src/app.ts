@@ -37,6 +37,9 @@ import { registerScreenGateway, registerScreenRoutes } from "./screen/gateway.js
 import { notifyTaskSettled, registerNotificationRoutes } from "./notify/index.js";
 import { dispatchDue, RoutineError, usersToWake } from "./routines/service.js";
 import { registerRoutineRoutes as registerRoutineHttp } from "./routines/routes.js";
+import { registerAlertRoutes } from "./routines/alerts.js";
+import { bindRoutineHub, startRoutineWatchdogLoop } from "./routines/watchdog.js";
+import { registerWebhookRoutes } from "./webhooks/inbound.js";
 import type { AppRuntime } from "./providers.js";
 import { registerAdminRoutes } from "./routes/admin.js";
 import { registerChatRoutes } from "./routes/chat.js";
@@ -100,6 +103,7 @@ export function buildApp(ctx: ControlContext, options: AppOptions = {}) {
   });
   const { db, driver, config, key } = ctx;
   const hub = createHub();
+  bindRoutineHub(app, hub);
   let disconnectScreens = (_userId: string) => {};
   const runtime = createRuntime(config, db, {
     ...(options.fetch ? { fetch: options.fetch } : {}),
@@ -270,6 +274,8 @@ export function buildApp(ctx: ControlContext, options: AppOptions = {}) {
   };
   registerRoutineHttp(app, { db, enqueue: enqueueRoutine, userStatus: (userId) => routineUserStatus(ctx, runtime, userId) });
   registerNotificationRoutes(app, { db });
+  registerAlertRoutes(app, { db, key, now });
+  registerWebhookRoutes(app, { db, key, now, publicUrl: config.publicUrl, enqueue: (item) => chat.enqueueWebhook(item) });
   const fetchImpl = options.fetch ?? fetch;
   const reconcileAttempted = new Set<string>();
   const reconcileInflight = new Map<string, Promise<void>>();
@@ -431,6 +437,8 @@ export function startReconcileLoop(ctx: ControlContext, intervalMs = 30_000): ()
   timer.unref();
   return () => clearInterval(timer);
 }
+
+export { startRoutineWatchdogLoop };
 
 export function startRoutineLoop(app: FastifyInstance, ctx: ControlContext, intervalMs = 30_000): () => void {
   const runtime = runtimes.get(app)!;

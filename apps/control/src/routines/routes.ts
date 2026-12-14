@@ -20,9 +20,11 @@ export function registerRoutineRoutes(app: FastifyInstance, deps: { db: AppDatab
     if (!routines) return reply.code(404).send({ error: "找不到 bot" });
     return { routines };
   });
-  app.get<{ Params: { id: string } }>("/api/routines/:id/runs", async (request, reply) => {
+  app.get<{ Params: { id: string }; Querystring: { limit?: string } }>("/api/routines/:id/runs", async (request, reply) => {
     const id = user(request, reply); if (!id) return;
-    try { return { runs: service.history(id, request.params.id) }; } catch (caught) { return error(reply, caught); }
+    const requested = Number(request.query.limit);
+    const limit = Number.isInteger(requested) && requested > 0 ? requested : 50;
+    try { return { runs: service.ledger(id, request.params.id, limit) }; } catch (caught) { return error(reply, caught); }
   });
   app.post<{ Params: { id: string } }>("/api/routines/:id/confirm", async (request, reply) => {
     const id = user(request, reply); if (!id) return;

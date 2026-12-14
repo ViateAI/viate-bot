@@ -238,7 +238,7 @@ export function createApprovalGate(options: ApprovalGateOptions): ApprovalGate {
       const bot = db.prepare("select b.id, b.user_id, b.settings_json, t.trigger from tasks t join bots b on b.id=t.bot_id where t.id=? and b.deleted_at is null")
         .get(taskId) as { id: string; user_id: string; settings_json: string; trigger: string } | undefined;
       if (!bot) return { block: true, reason: "找不到任务" };
-      const fromBot = bot.trigger === "bot_message";
+      const untrusted = bot.trigger === "bot_message" || bot.trigger === "webhook";
       const name = context.toolCall.name;
       const settings = readBotSettings(bot.settings_json);
       const risky = typeof options.riskyToolNames === "function" ? options.riskyToolNames(bot.id) : options.riskyToolNames;
@@ -258,7 +258,7 @@ export function createApprovalGate(options: ApprovalGateOptions): ApprovalGate {
       if (name === "propose_approval_rule") {
         const problem = proposalError(context.args);
         if (problem) return { block: true, reason: problem };
-      } else if (!fromBot && settings.approveNone && name !== "request_app_publish") {
+      } else if (!untrusted && settings.approveNone && name !== "request_app_publish") {
         const gated = name === "update_bot_profile" ? profileNeedsApproval(context.args) : Boolean(category);
         if (gated) {
           auditRepository(options.db).write(adminScope(bot.user_id), "approval.skip_all", bot.id, { note: "全部免审批", taskId, tool: name });
@@ -267,9 +267,9 @@ export function createApprovalGate(options: ApprovalGateOptions): ApprovalGate {
         return undefined;
       }
       if (name === "update_bot_profile" && !profileNeedsApproval(context.args)) return undefined;
-      if (!category || (!fromBot && skipsApproval(category, settings))) return undefined;
-      if (!fromBot && autoRule(taskId, bot.id, bot.user_id, name, context.args, category)) return undefined;
-      if (!fromBot && category === "browser" && name !== "browser_open") {
+      if (!category || (!untrusted && skipsApproval(category, settings))) return undefined;
+      if (!untrusted && autoRule(taskId, bot.id, bot.user_id, name, context.args, category)) return undefined;
+      if (!untrusted && category === "browser" && name !== "browser_open") {
         const rules = approvalRuleRepository(options.db).active(userScope(bot.user_id), bot.id);
         if (rules.some((rule) => rule.category === "browser")) {
           const page = await options.browserUrl?.(taskId, name, context.args);
@@ -295,7 +295,7 @@ export function createApprovalGate(options: ApprovalGateOptions): ApprovalGate {
         }
       }
       if (!id) {
-        if (!fromBot && taskGrantsEnabled(options.db, bot.settings_json)) {
+        if (!untrusted && taskGrantsEnabled(options.db, bot.settings_json)) {
           const storedGrant = db.prepare("select 1 as n from task_approval_grants where task_id=? and revoked_at is null limit 1").get(taskId);
           if (storedGrant) {
             const page = name === "browser_open"
@@ -390,7 +390,7 @@ export function createApprovalGate(options: ApprovalGateOptions): ApprovalGate {
           emitMeta(taskId, name, {
             source: "manual",
             label: approvalMetaLabel("manual"),
-            consequence: consequenceFor(bot.id, name, currentArgs, fromBot).consequence,
+            consequence: consequenceFor(bot.id, name, currentArgs, untrusted).consequence,
           });
           return undefined;
         }
@@ -444,7 +444,7 @@ export function createApprovalGate(options: ApprovalGateOptions): ApprovalGate {
     for (const item of rows) {
       let args: unknown = {};
       try { args = JSON.parse(item.argsJson) as unknown; } catch { args = {}; }
-      const fromBot = item.trigger === "bot_message";
+      const fromBot = item.trigger === "bot_message" || item.trigger === "webhook";
       const risky = riskyFor(item.botId);
       const page = await currentPage(item.taskId, item.tool, args);
       const classified = consequenceFor(item.botId, item.tool, args, fromBot, page);
