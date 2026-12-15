@@ -41,6 +41,7 @@ const ACTIONS: Record<string, string> = {
   request_takeover: "请求你接管",
   install_mcp: "申请安装应用",
   propose_routine: "创建定时任务草稿",
+  propose_skill: "提议技能草稿",
   update_bot_profile: "修改资料",
   propose_approval_rule: "提议自动审批规则",
   request_app_publish: "申请公开应用",
@@ -145,6 +146,8 @@ function toolTarget(name: string, args: Record<string, unknown>): string | undef
       return string(args.filename) ?? (typeof args.path === "string" ? basename(args.path) : undefined);
     case "send_to_bot":
       return string(args.bot);
+    case "propose_skill":
+      return string(args.name);
     case "request_secret":
       return string(args.label);
     case "install_mcp":
@@ -179,6 +182,8 @@ function successNote(name: string, args: Record<string, unknown>, details: Recor
       return typeof details.value === "string" ? `已选 ${details.value}` : undefined;
     case "send_to_bot":
       return "已发出";
+    case "propose_skill":
+      return "已提交审阅";
     default:
       return undefined;
   }

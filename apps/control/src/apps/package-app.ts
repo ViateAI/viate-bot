@@ -110,10 +110,8 @@ function assertNoSecrets(pkg: ValidatedPackage, secrets: readonly string[]): voi
   for (const file of pkg.files) {
     if (file.data.includes(0)) continue;
     const text = file.data.toString("utf8");
-    if (PRIVATE_KEY.test(text)) rejectSecret(file.path, "私钥块");
-    if (KEY_PREFIX.test(text)) rejectSecret(file.path, "密钥前缀");
-    if (BEARER.test(text)) rejectSecret(file.path, "Bearer 令牌");
-    if (known.some((value) => text.includes(value))) rejectSecret(file.path, "已知密钥");
+    const rule = secretTextRule(text, known);
+    if (rule) rejectSecret(file.path, rule);
   }
   const mcp = pkg.files.find((file) => file.path === "mcp.json");
   if (!mcp || mcp.data.includes(0)) return;
@@ -167,6 +165,16 @@ function declaredKeys(extension: Record<string, unknown>): Set<string> {
 
 function rejectSecret(path: string, rule: string): never {
   throw new CatalogRejected(`${path}: ${rule}`, 400);
+}
+
+/** 只返回规则名。调用方不得把原文拼进错误。 */
+export function secretTextRule(text: string, known: readonly string[], configValues: readonly string[] = []): string | undefined {
+  if (PRIVATE_KEY.test(text)) return "私钥块";
+  if (KEY_PREFIX.test(text)) return "密钥前缀";
+  if (BEARER.test(text)) return "Bearer 令牌";
+  if (known.some((value) => value.length > 0 && text.includes(value))) return "已知密钥";
+  if (configValues.some((value) => value.length >= 4 && text.includes(value))) return "配置明文";
+  return undefined;
 }
 
 export function packageKinds(pkg: ValidatedPackage): string[] {

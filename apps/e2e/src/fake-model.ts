@@ -54,6 +54,7 @@ export function startFakeModel(port: number): Promise<import("node:http").Server
 export function startFakeMachine(port: number, token: string): Promise<import("node:http").Server> {
   const files = new Map<string, string>();
   const uploaded = new Map<string, Buffer>();
+  const installed = new Map<string, string>();
   const server = createServer((req, res) => {
     if (req.headers.authorization !== `Bearer ${token}`) {
       res.writeHead(401).end();
@@ -107,8 +108,29 @@ export function startFakeMachine(port: number, token: string): Promise<import("n
         return;
       }
       if (req.url?.startsWith("/apps/install")) {
+        const name = url.searchParams.get("name");
+        if (name) installed.set(name, name);
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ routines: [] }));
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/skills") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          skills: [...installed.keys()].map((name) => ({ name, description: "Installed skill", source: name })),
+        }));
+        return;
+      }
+      if (url.pathname === "/skills/read") {
+        const parsed = JSON.parse(body) as { name?: string };
+        const name = parsed.name ?? "";
+        if (!installed.has(name)) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "技能不存在" }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ name, content: `skill ${name}`, truncated: false }));
         return;
       }
       if (req.method === "GET" && req.url?.startsWith("/apps/")) {
@@ -199,6 +221,23 @@ function script(body: string): string {
     return textSse(`工具读到 ${stdout}，图片是${colors.join("、")}`);
   }
   if (text.includes("e2e-tools")) return tools >= 6 ? textSse("结论已经给出") : toolSse("shell_exec", { cmd: `echo round-${tools}` });
+  if (text.includes("e2e-skill-discard") || text.includes("e2e-skill-keep") || text.includes("e2e-skill-update")) {
+    if (tools === 0) {
+      const name = text.includes("e2e-skill-discard") ? "e2e-discard" : "e2e-notes";
+      const content = `${"Record the steps that worked. Check the input, then repeat the same order, and leave a result that can be reviewed. ".repeat(2)}${text.includes("e2e-skill-update") ? "\nAdd a final check before answering." : ""}`;
+      return toolSse("propose_skill", {
+        name,
+        description: "Reuse the steps from a finished task",
+        content,
+        note: "这次步骤以后还会用到",
+      });
+    }
+    return textSse(toolText(body).includes("已提交技能草稿") ? "草稿已提交" : "草稿没有提交");
+  }
+  if (text.includes("e2e-skill-read")) {
+    if (tools === 0) return toolSse("skill_read", { name: "e2e-notes" });
+    return toolText(body).includes("找不到") ? textSse("e2e-skill-hidden") : textSse("e2e-skill-visible");
+  }
   if (text.includes("e2e-shell-summary")) {
     if (tools === 0) return toolSse("shell_exec", { cmd: "true" });
     if (tools === 1) return toolSse("shell_exec", { cmd: "exit 3" });

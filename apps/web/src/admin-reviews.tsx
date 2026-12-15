@@ -28,6 +28,11 @@ interface ReviewDetail {
   config: Array<{ key: string; secret: boolean }>;
   routines: Array<{ cron: string; timezone: string; prompt: string }>;
   diff: { added: string[]; removed: string[]; modified: string[] } | null;
+  requester?: string;
+  bot?: string | null;
+  taskId?: string | null;
+  origin?: "skill_proposal" | "user_package" | "upload";
+  fileDiffs?: Array<{ path: string; diff: string }>;
 }
 
 interface ReviewFile {
@@ -144,6 +149,11 @@ function ReviewDetail({ id, onClose, onDecided }: { id: string; onClose: () => v
       <div>
       <h2 className="text-lg font-medium [overflow-wrap:anywhere]">{card.name} {card.version}</h2>
         <p className="mt-2 whitespace-pre-wrap break-all text-sm text-secondary">说明：{card.note}</p>
+        <p className="mt-2 break-all text-sm" data-testid="admin-review-origin">
+          来源：{originLabel(card.origin)} · 申请人 {card.requester ?? "未知"}
+          {card.bot ? ` · bot ${card.bot}` : ""}
+          {card.taskId ? ` · 任务 ${card.taskId}` : ""}
+        </p>
       </div>
       <p className="break-all rounded-lg bg-code px-2.5 py-1.5 font-mono text-xs">SHA-256 {card.sha256}</p>
       <section className="grid gap-2">
@@ -193,6 +203,12 @@ function ReviewDetail({ id, onClose, onDecided }: { id: string; onClose: () => v
             <p className="break-all text-amber-fg">修改：{card.diff.modified.join("、") || "无"}</p>
           </>
         ) : <p>没有更早的已批准版本</p>}
+        {(card.fileDiffs ?? []).map((item) => (
+          <details key={item.path} className="min-w-0" data-testid="admin-review-file-diff">
+            <summary className="cursor-pointer break-all">{item.path}</summary>
+            <pre className="overflow-auto whitespace-pre-wrap break-all text-sm">{item.diff}</pre>
+          </details>
+        ))}
       </section>
       {decide.isError ? <p role="alert">{decide.error.message}</p> : null}
       <div className="decide decide-info grid gap-3 p-3">
@@ -249,4 +265,10 @@ function stateClass(state: string): string {
     default:
       return "text-muted";
   }
+}
+
+function originLabel(origin: ReviewDetail["origin"]): string {
+  if (origin === "skill_proposal") return "bot 技能提议";
+  if (origin === "user_package") return "用户打包";
+  return "上传";
 }

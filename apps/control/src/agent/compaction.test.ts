@@ -245,8 +245,8 @@ describe("context summary", () => {
     });
     const { config, ctx } = await opened({
       VB_MODEL_BASE_URL: `http://127.0.0.1:${modelPort}/v1`,
-      // 工具声明算进上下文。窗口要让第一次请求先调用工具，工具结果再把更早的对话压成摘要。
-      VB_MODEL_CONTEXT_TOKENS: "9060",
+      // 工具声明算进上下文，包括 propose_skill。窗口要让第一次请求先调用工具，工具结果再把更早的对话压成摘要。
+      VB_MODEL_CONTEXT_TOKENS: "9320",
       VB_MAX_TASK_STEPS: "2",
     });
     const scope = userScope("user-a");

@@ -176,6 +176,8 @@ export interface DisplayScreenshotResponse {
 export interface SkillListEntry {
   name: string;
   description: string;
+  /** 技能来自用户目录时是 user，来自已安装应用时是应用名。旧客户端可以不传。 */
+  source?: string;
 }
 
 export interface SkillListResponse {

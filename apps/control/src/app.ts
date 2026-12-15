@@ -27,6 +27,7 @@ import { devMachineBypass, rememberDevMachine } from "./machines/ready.js";
 import { applyRetention, flushMinutes, opsMinutes } from "./ops/rollup.js";
 import { registerOpsRoutes } from "./ops/routes.js";
 import { reconcileMachineApps, registerCatalogRoutes } from "./apps/catalog.js";
+import { registerSkillProposalRoutes } from "./apps/skill-proposals.js";
 import { registerApprovalRoutes } from "./approvals/routes.js";
 import { createUserFlights, type UserFlights } from "./screen/flight.js";
 import { createScreenInputDrain } from "./screen/input-drain.js";
@@ -353,6 +354,15 @@ export function buildApp(ctx: ControlContext, options: AppOptions = {}) {
           createdAt: row.createdAt,
         }),
       });
+    },
+  });
+  registerSkillProposalRoutes(app, {
+    db,
+    key,
+    dataDir: config.dataDir,
+    installer: catalogInstaller,
+    wake: async (userId) => {
+      await prepare(userId, () => {});
     },
   });
   registerSecretRoutes(app, { db, key });

@@ -328,9 +328,9 @@ describe("machine apps", () => {
       expect((await runtime.inspect("fixture")).mcpServers).toEqual(["fixture"]);
       expect(installed.riskyTools).toEqual(["fixture.danger"]);
       const skills = await runtime.listSkills();
-      expect(skills.skills).toEqual([{ name: "greet", description: "Say hello" }]);
+      expect(skills.skills).toEqual([{ name: "greet", description: "Say hello", source: "fixture" }]);
       const greet = skills.skills[0];
-      expect(greet && Object.keys(greet).sort()).toEqual(["description", "name"]);
+      expect(greet && Object.keys(greet).sort()).toEqual(["description", "name", "source"]);
       const read = await runtime.readSkill("greet");
       expect(read.truncated).toBe(false);
       expect(read.content).toContain("Hello");
@@ -463,7 +463,7 @@ describe("machine apps", () => {
       "技能不合规：wrong",
     ]);
     const skills = await runtime.listSkills();
-    expect(skills.skills).toEqual([{ name: "multi", description: "Say hello\nacross lines" }]);
+    expect(skills.skills).toEqual([{ name: "multi", description: "Say hello\nacross lines", source: "skills" }]);
   });
 
   it("installs two apps concurrently", async () => {
@@ -643,7 +643,7 @@ process.stdin.on("data", (chunk) => {
       expect(installed.warnings.some((warning) => warning.includes("已跳过无效 MCP：expanded"))).toBe(true);
       expect(installed.warnings.some((warning) => warning.includes("已跳过无效 MCP：templated"))).toBe(true);
       expect(installed.warnings.some((warning) => warning.includes("已跳过无效 MCP：nested"))).toBe(true);
-      expect((await runtime.listSkills()).skills).toEqual([{ name: "greet", description: "Say hello" }]);
+      expect((await runtime.listSkills()).skills).toEqual([{ name: "greet", description: "Say hello", source: "secretapp" }]);
       const inspection = await runtime.inspect("secretapp");
       expect(inspection.mcpServers).toEqual(["good"]);
       expect(JSON.stringify(inspection)).not.toContain(secret);

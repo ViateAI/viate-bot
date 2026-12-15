@@ -155,7 +155,7 @@ function readArgs(args: unknown): { name: string; version: string; note: string 
   return { name: record.name, version: record.version, note: record.note };
 }
 
-function requireNote(note: string): string {
+export function requireNote(note: string): string {
   const length = noteLength(note);
   if (length === 0) throw new CatalogRejected("说明不能为空", 400);
   if (length > NOTE_LIMIT) throw new CatalogRejected("说明过长", 400);

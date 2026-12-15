@@ -1188,6 +1188,14 @@ export function AdminSettings() {
       fsConfineConfig?: { enabled: boolean; allow: string[]; deny: string[] };
       crossUserBotMessaging?: boolean;
       taskApprovalGrants?: boolean;
+      skillProposalPolicy?: {
+        enabled: boolean;
+        maxPerBotPerDay: number;
+        maxPendingPerUser: number;
+        maxPerTask: number;
+        minTaskSteps: number;
+        minContentChars: number;
+      };
     }>("/api/admin/settings"),
   });
   const [prompt, setPrompt] = useState("");
@@ -1200,6 +1208,38 @@ export function AdminSettings() {
   const crossOn = crossDraft ?? settings.data?.crossUserBotMessaging ?? false;
   const [taskGrantDraft, setTaskGrantDraft] = useState<boolean | null>(null);
   const taskGrantsOn = taskGrantDraft ?? settings.data?.taskApprovalGrants ?? true;
+  const policy = settings.data?.skillProposalPolicy;
+  const [policyEnabled, setPolicyEnabled] = useState<boolean | null>(null);
+  const [policyNumbers, setPolicyNumbers] = useState<Record<string, string> | null>(null);
+  const [policyError, setPolicyError] = useState("");
+  const [policySaved, setPolicySaved] = useState("");
+  const policyOn = policyEnabled ?? policy?.enabled ?? true;
+  const policyValue = (key: "maxPerBotPerDay" | "maxPendingPerUser" | "maxPerTask" | "minTaskSteps" | "minContentChars") =>
+    policyNumbers?.[key] ?? (policy ? String(policy[key]) : "");
+  const savePolicy = useMutation({
+    mutationFn: () => api("/api/admin/skill-proposal-policy", {
+      method: "PUT",
+      body: JSON.stringify({
+        enabled: policyOn,
+        maxPerBotPerDay: Number(policyValue("maxPerBotPerDay")),
+        maxPendingPerUser: Number(policyValue("maxPendingPerUser")),
+        maxPerTask: Number(policyValue("maxPerTask")),
+        minTaskSteps: Number(policyValue("minTaskSteps")),
+        minContentChars: Number(policyValue("minContentChars")),
+      }),
+    }),
+    onSuccess: async () => {
+      setPolicyError("");
+      setPolicySaved("技能提议策略已保存");
+      setPolicyEnabled(null);
+      setPolicyNumbers(null);
+      await confineClient.invalidateQueries({ queryKey: ["admin-settings"] });
+    },
+    onError: (error: Error) => {
+      setPolicySaved("");
+      setPolicyError(error.message);
+    },
+  });
   const [allowText, setAllowText] = useState<string | null>(null);
   const [denyText, setDenyText] = useState<string | null>(null);
   const [listError, setListError] = useState("");
@@ -1375,6 +1415,28 @@ export function AdminSettings() {
           />
           <span className="min-w-0">允许任务级临时授权和批量放行。默认开启。关闭后审批退回逐次确认，已有的本任务授权不再匹配。</span>
         </label>
+      </section>
+      <section className="grid gap-3 rounded-xl border border-line bg-surface p-4" data-testid="skill-proposal-policy">
+        <h2 className="text-sm font-medium">技能提议</h2>
+        <label className="flex items-start gap-2 text-sm">
+          <input data-testid="skill-proposal-enabled" className="mt-1" type="checkbox" checked={policyOn} onChange={(event) => setPolicyEnabled(event.target.checked)} />
+          <span className="min-w-0">允许 bot 提议技能草稿。关闭后不能再提议，已有草稿仍可审阅。</span>
+        </label>
+        {([
+          ["maxPerBotPerDay", "每个 bot 每天最多"],
+          ["maxPendingPerUser", "每个用户待审上限"],
+          ["maxPerTask", "每个任务最多"],
+          ["minTaskSteps", "最少任务步骤"],
+          ["minContentChars", "正文最少字符"],
+        ] as const).map(([key, label]) => (
+          <label key={key} className="grid gap-1 text-sm">
+            {label}
+            <input data-testid={`skill-proposal-${key}`} className={field} inputMode="numeric" value={policyValue(key)} onChange={(event) => setPolicyNumbers({ ...(policyNumbers ?? {}), [key]: event.target.value })} />
+          </label>
+        ))}
+        <button className={button} type="button" disabled={savePolicy.isPending} onClick={() => savePolicy.mutate()}>保存技能提议策略</button>
+        {policySaved ? <p className="text-sm text-ok">{policySaved}</p> : null}
+        {policyError ? <p className="text-sm text-danger">{policyError}</p> : null}
       </section>
       <section className="grid gap-3 rounded-xl border border-line bg-surface p-4">
         <h2 className="text-sm font-medium">平台提示词</h2>

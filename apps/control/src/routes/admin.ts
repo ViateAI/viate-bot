@@ -25,6 +25,7 @@ import { auditRepository } from "../db/audit.js";
 import { ConfinePathError, settingsRepository } from "../db/settings.js";
 import { crossUserBotMessagingEnabled, setCrossUserBotMessaging } from "../agent/bot-peer-policy.js";
 import { setTaskApprovalGloballyEnabled, taskApprovalGloballyEnabled } from "../approvals/task-grants.js";
+import { readSkillProposalPolicy, saveSkillProposalPolicy, SkillProposalPolicyRejected } from "../apps/skill-proposal-policy.js";
 import { assertModelLimit, ModelLimitRejected, readModelLimits, saveModelLimit } from "../model-limits.js";
 import { ModelRateRejected, readModelRate, saveModelRate } from "../model-rate.js";
 import { readGlobalTaskTokenBudget, saveGlobalTaskTokenBudget, TaskBudgetRejected } from "../task-budget.js";
@@ -291,7 +292,21 @@ export function registerAdminRoutes(app: FastifyInstance, deps: ProvisionDeps & 
       fsConfineConfig: settings.fsConfineConfig(),
       crossUserBotMessaging: crossUserBotMessagingEnabled(deps.db),
       taskApprovalGrants: taskApprovalGloballyEnabled(deps.db),
+      skillProposalPolicy: readSkillProposalPolicy(deps.db),
     };
+  });
+
+  app.put("/api/admin/skill-proposal-policy", async (request, reply) => {
+    const scope = actor(request);
+    if (!scope) return reply.code(404).send({ error: "找不到" });
+    try {
+      const saved = saveSkillProposalPolicy(deps.db, request.body);
+      auditRepository(deps.db).write(scope, "settings.skill_proposal_policy", "settings", { ...saved });
+      return { skillProposalPolicy: saved };
+    } catch (error) {
+      if (error instanceof SkillProposalPolicyRejected) return reply.code(400).send({ error: error.message });
+      return sendError(reply, error);
+    }
   });
 
   app.put("/api/admin/task-approval-grants", async (request, reply) => {

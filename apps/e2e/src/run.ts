@@ -37,6 +37,7 @@ export async function runSuite(): Promise<void> {
   const browser = await launchBrowser();
   // The login adapter is selected at runtime by VB_E2E_LOGIN_MODULE.
   const login = (await import(pathToFileURL(resolve(process.env.INIT_CWD || process.cwd(), loginPath)).href)) as LoginModule;
+  let failure: unknown;
   try {
     if (local) await checkWorkLayout(browser, baseURL);
     const adminState = await login.login({ browser, baseURL, role: "admin" });
@@ -337,14 +338,18 @@ export async function runSuite(): Promise<void> {
     });
     if (shots) await page.screenshot({ path: `${shots}/budget-failed.png` });
     if (local) await publishOwnApp(page, adminPage, userApi, adminApi, baseURL, botId, userCsrf, adminCsrf);
+    if (local) await skillProposalFlow(page, adminPage, userApi, adminApi, baseURL, botId, userCsrf, adminCsrf, model);
+  } catch (error) {
+    failure = error;
   } finally {
     let cleanupFailures = 0;
     for (const cleanup of cleanups.reverse()) {
       try { await cleanup(); } catch { cleanupFailures += 1; }
     }
     await browser.close();
-    if (cleanupFailures) throw new Error(`E2E cleanup failed: ${cleanupFailures} operation(s); verify test account resources`);
+    if (!failure && cleanupFailures) throw new Error(`E2E cleanup failed: ${cleanupFailures} operation(s); verify test account resources`);
   }
+  if (failure) throw failure;
   console.log("E2E passed; extra bots and routines removed, primary bot kept, temporary settings restored; login sessions stayed in memory");
 }
 
@@ -693,6 +698,148 @@ async function publishOwnApp(
   });
   const installs = await json<{ installs: Array<{ name: string; state: string }> }>(adminApi, `${baseURL}/api/apps/installs`);
   if (!installs.installs.some((install) => install.name === "e2enotes" && install.state === "installed")) throw new Error("另一个用户没有装上已公开的应用");
+}
+
+async function skillProposalFlow(
+  page: Page,
+  adminPage: Page,
+  userApi: HttpClient,
+  adminApi: HttpClient,
+  baseURL: string,
+  botId: string,
+  userCsrf: string,
+  adminCsrf: string,
+  model: string,
+): Promise<void> {
+  const other = await json<{ bot: { id: string } }>(userApi, `${baseURL}/api/bots`, {
+    method: "POST",
+    headers: { "x-vb-csrf": userCsrf },
+    data: { name: "技能乙", model },
+  });
+  const otherId = other.bot.id;
+  await json(adminApi, `${baseURL}/api/admin/skill-proposal-policy`, {
+    method: "PUT",
+    headers: { "x-vb-csrf": adminCsrf },
+    data: { enabled: true, maxPerBotPerDay: 10, maxPendingPerUser: 10, maxPerTask: 2, minTaskSteps: 0, minContentChars: 40 },
+  });
+  await page.goto(`${baseURL}/b/${botId}`);
+  const discarded = await say(page, botId, "e2e-skill-discard");
+  await waitState(userApi, baseURL, discarded.taskId, "succeeded");
+  const task = await json<{ task: { id: string } }>(userApi, `${baseURL}/api/tasks/${discarded.taskId}`);
+  if (task.task.id !== discarded.taskId) throw new Error("拒绝前的任务记录丢了");
+  const pending = await json<{ proposals: Array<{ id: string; skillName: string; state: string }> }>(userApi, `${baseURL}/api/skill-proposals`);
+  const rejectId = pending.proposals.find((item) => item.skillName === "e2e-discard" && item.state === "pending")?.id;
+  if (!rejectId) throw new Error("没有待审的丢弃草稿");
+  await json(userApi, `${baseURL}/api/skill-proposals/${rejectId}/reject`, {
+    method: "POST",
+    headers: { "x-vb-csrf": userCsrf },
+    data: { reason: "不需要" },
+  });
+  await page.goto(`${baseURL}/b/${botId}`);
+  const kept = await say(page, botId, "e2e-skill-keep");
+  await waitState(userApi, baseURL, kept.taskId, "succeeded");
+  await page.goto(`${baseURL}/apps`);
+  await page.getByTestId("apps-filter-proposals").click();
+  await page.getByTestId("skill-proposal-row").filter({ hasText: "e2e-notes" }).click();
+  await page.getByTestId("skill-proposal-detail").waitFor();
+  const note = await page.getByTestId("skill-proposal-note").innerText();
+  if (!note.includes("以后还会用到")) throw new Error(`提议理由不对：${note}`);
+  for (const theme of ["light", "dark"] as const) {
+    await page.evaluate((name) => {
+      localStorage.setItem("viate-theme", name);
+      document.documentElement.dataset.theme = name;
+    }, theme);
+    for (const size of [
+      { width: 1280, height: 800 },
+      { width: 1920, height: 1080 },
+      { width: 768, height: 900 },
+      { width: 375, height: 800 },
+    ]) {
+      await page.setViewportSize(size);
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1);
+      if (overflow) throw new Error(`技能提议在 ${theme} ${size.width}px 横向溢出`);
+    }
+  }
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.getByTestId("skill-proposal-publish").check();
+  await page.getByTestId("skill-proposal-approve").click();
+  await waitFor(async () => {
+    const rows = await json<{ installs: Array<{ name: string }> }>(userApi, `${baseURL}/api/apps/installs`);
+    return rows.installs.some((item) => item.name === "e2e-notes") ? "ok" : "批准后还没有安装";
+  });
+  const installs = await json<{ installs: Array<{ id: string; name: string }> }>(userApi, `${baseURL}/api/apps/installs`);
+  const install = installs.installs.find((item) => item.name === "e2e-notes");
+  if (!install) throw new Error("批准后没有安装技能");
+  const bots = await json<{ bots: Array<{ id: string; enabled: boolean }> }>(userApi, `${baseURL}/api/apps/installs/${install.id}/bots`);
+  const enabled = new Map(bots.bots.map((bot) => [bot.id, bot.enabled]));
+  if (enabled.get(botId) !== true || enabled.get(otherId) !== false) throw new Error("技能没有按选定 bot 启用");
+  await json(userApi, `${baseURL}/api/bots/${botId}/approval-settings`, {
+    method: "PUT",
+    headers: { "x-vb-csrf": userCsrf },
+    data: { approveNone: true, alwaysAllow: ["mcp"] },
+  });
+  await json(userApi, `${baseURL}/api/bots/${otherId}/approval-settings`, {
+    method: "PUT",
+    headers: { "x-vb-csrf": userCsrf },
+    data: { approveNone: true, alwaysAllow: ["mcp"] },
+  });
+  await page.goto(`${baseURL}/b/${botId}`);
+  const readerA = await say(page, botId, "e2e-skill-read");
+  await waitState(userApi, baseURL, readerA.taskId, "succeeded");
+  await page.getByText("e2e-skill-visible").waitFor({ timeout: TASK_TIMEOUT_MS });
+  await page.goto(`${baseURL}/b/${otherId}`);
+  const readerB = await say(page, otherId, "e2e-skill-read");
+  await waitState(userApi, baseURL, readerB.taskId, "succeeded");
+  const reader = await json<{ id: string }>(userApi, `${baseURL}/api/me`);
+  await json(adminApi, `${baseURL}/api/admin/users/${reader.id}/process-detail`, {
+    method: "PATCH",
+    headers: { "x-vb-csrf": adminCsrf },
+    data: { enabled: true },
+  });
+  const hiddenSteps = await json<{ steps: Array<{ requestJson: string | null; responseJson: string | null }> }>(userApi, `${baseURL}/api/tasks/${readerB.taskId}/steps`);
+  const hiddenBlob = JSON.stringify(hiddenSteps);
+  if (!hiddenBlob.includes("找不到")) throw new Error(`bot B 没有被挡住：${hiddenBlob.slice(0, 800)}`);
+  const before = await json<{ apps: Array<{ name: string }> }>(adminApi, `${baseURL}/api/apps`);
+  if (before.apps.some((item) => item.name === "e2e-notes")) throw new Error("审批前其他用户看到了技能");
+  await adminPage.goto(`${baseURL}/admin/app-reviews`);
+  const reviews = await json<{ requests: Array<{ id: string; name: string; state: string }> }>(adminApi, `${baseURL}/api/admin/app-reviews`);
+  const review = reviews.requests.find((item) => item.name === "e2e-notes" && item.state === "pending");
+  if (!review) throw new Error("审批队列里没有技能提议");
+  await adminPage.getByTestId(`admin-review-${review.id}`).click();
+  const origin = adminPage.getByTestId("admin-review-origin");
+  await origin.waitFor();
+  const originText = await origin.innerText();
+  if (!originText.includes("bot 技能提议") || !originText.includes(kept.taskId)) throw new Error(`来源标记不对：${originText}`);
+  const proposal = await json<{ conversationId: string }>(userApi, `${baseURL}/api/skill-proposals/${(await json<{ proposals: Array<{ id: string; skillName: string; state: string }> }>(userApi, `${baseURL}/api/skill-proposals`)).proposals.find((item) => item.skillName === "e2e-notes")?.id ?? ""}`);
+  if (proposal.conversationId && originText.includes(proposal.conversationId)) throw new Error("审批页暴露了对话");
+  await adminPage.getByTestId("admin-review-approve").click();
+  await waitFor(async () => {
+    const after = await json<{ apps: Array<{ name: string }> }>(adminApi, `${baseURL}/api/apps`);
+    return after.apps.some((item) => item.name === "e2e-notes") ? "ok" : "其他用户还看不到技能";
+  });
+  await page.goto(`${baseURL}/b/${botId}`);
+  const updatedTask = await say(page, botId, "e2e-skill-update");
+  await waitState(userApi, baseURL, updatedTask.taskId, "succeeded");
+  const drafts = await json<{ proposals: Array<{ id: string; skillName: string; state: string }> }>(userApi, `${baseURL}/api/skill-proposals`);
+  const update = drafts.proposals.find((item) => item.skillName === "e2e-notes" && item.state === "pending");
+  if (!update) throw new Error("没有更新草稿");
+  const detail = await json<{ diff: string | null }>(userApi, `${baseURL}/api/skill-proposals/${update.id}`);
+  if (!detail.diff?.includes("+Add a final check")) throw new Error("更新草稿没有逐行差异");
+  const published = await json<{ publishRequestId: string | null }>(userApi, `${baseURL}/api/skill-proposals/${update.id}/approve`, {
+    method: "POST",
+    headers: { "x-vb-csrf": userCsrf },
+    data: { enabledBotIds: [botId], submitForPublish: true, publishNote: "补上核对" },
+  });
+  if (!published.publishRequestId) throw new Error("更新没有进入审批");
+  await adminPage.goto(`${baseURL}/admin/app-reviews`);
+  await adminPage.getByTestId(`admin-review-${published.publishRequestId}`).click();
+  await adminPage.getByTestId("admin-review-file-diff").waitFor();
+  await json(userApi, `${baseURL}/api/apps/installs/${install.id}/uninstall`, {
+    method: "POST",
+    headers: { "x-vb-csrf": userCsrf },
+    data: {},
+  });
+  await json(userApi, `${baseURL}/api/bots/${otherId}`, { method: "DELETE", headers: { "x-vb-csrf": userCsrf } });
 }
 
 async function waitQuiet(api: HttpClient, baseURL: string, taskId: string, expectState?: string): Promise<void> {

@@ -30,6 +30,7 @@ const TOOL_LABELS: Record<string, string> = {
   request_takeover: "正在请求接管",
   install_mcp: "正在请求安装应用",
   propose_routine: "正在创建定时任务",
+  propose_skill: "正在提议技能",
   search_apps: "正在搜索应用",
   package_app: "正在打包应用",
   request_app_publish: "正在申请公开应用",

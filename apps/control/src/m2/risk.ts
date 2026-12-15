@@ -30,12 +30,13 @@ export const READ_ONLY_TOOLS: Record<string, true> = {
 
 /**
  * 只写控制面自己的记录，不调用机器、浏览器或外部网络。
- * propose_routine 只插入禁用草稿，request_secret 只等待用户。
+ * propose_routine 只插入禁用草稿，propose_skill 只写入待审草稿，request_secret 只等待用户。
  */
 export const CONTROL_PLANE_TOOLS: Record<string, true> = {
   memory_save: true,
   memory_delete: true,
   propose_routine: true,
+  propose_skill: true,
   request_secret: true,
   save_secret_from_machine: true,
   link_app_credential: true,

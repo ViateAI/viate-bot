@@ -4,9 +4,11 @@
  * 页面不会直接请求用户填写的 MCP 地址。
  */
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import { useEffect, useId, useRef, useState, type DragEvent } from "react";
 import { api, ApiError, type Me } from "./api.js";
 import { isWorkDesktop, resolveMasterId, useMasterReturn, useWorkDesktop } from "./work-layout.js";
+import { InstallBotPicker, SkillProposalDetail, proposalStateText, type SkillProposalSummary } from "./skill-proposals.js";
 
 export const APP_ARCHIVE_MAX_BYTES = 200 * 1024 * 1024;
 export const APP_NAME_RE = /^[a-z0-9](?:[a-z0-9.-]{0,62}[a-z0-9])?$/;
@@ -52,6 +54,13 @@ export interface UserCatalogEntry {
   version: { id: string; version: string; recommended: boolean };
   publisher?: string | null;
   privateVersions?: Array<{ version: string; publishState: string; reason: string | null }>;
+  skillOrigin?: {
+    kind: "proposal";
+    botId?: string;
+    botName?: string;
+    taskId?: string;
+    conversationId?: string;
+  };
 }
 
 export interface InstallView {
@@ -153,6 +162,7 @@ export interface UserAppRow {
   install: InstallView | null;
   publisher: string | null;
   privateVersions: Array<{ version: string; publishState: string; reason: string | null }>;
+  skillOrigin?: UserCatalogEntry["skillOrigin"];
 }
 
 export type ConfigMode = "plain" | "secret" | "shared";
@@ -170,7 +180,7 @@ export interface ConfigDraft {
   prefix: string;
 }
 
-type CatalogFilter = "all" | "catalog" | "private" | "installed";
+type CatalogFilter = "all" | "catalog" | "private" | "installed" | "proposals";
 
 interface ConfirmState {
   title: string;
@@ -362,6 +372,7 @@ export function joinUserApps(catalog: UserCatalogEntry[], installs: InstallView[
       install: currentInstall(byApp.get(app.id) ?? []),
       publisher: app.publisher ?? null,
       privateVersions: app.privateVersions ?? [],
+      ...(app.skillOrigin ? { skillOrigin: app.skillOrigin } : {}),
     });
   }
   for (const [appId, list] of byApp) {
@@ -764,15 +775,29 @@ export function AppsPage() {
   const masterReturn = useMasterReturn();
   const rows = joinUserApps(catalog.data?.apps ?? [], installs.data?.installs ?? []);
   const needle = query.trim().toLowerCase();
-  const visible = rows.filter((row) => matchesFilter(row, filter, needle));
+  const proposalMode = filter === "proposals";
+  const visible = proposalMode ? [] : rows.filter((row) => matchesFilter(row, filter, needle));
+  const proposals = useQuery({
+    queryKey: ["skill-proposals"],
+    queryFn: () => api<{ pendingCount: number; proposals: SkillProposalSummary[] }>("/api/skill-proposals"),
+  });
+  const proposalRows = (proposals.data?.proposals ?? []).filter((item) => {
+    if (!proposalMode) return false;
+    if (item.state !== "pending") return false;
+    return needle.length === 0 || item.skillName.toLowerCase().includes(needle);
+  });
   const activeId = resolveMasterId(selectedId, visible.map((row) => row.id), desktop);
   const active = visible.find((row) => row.id === activeId) ?? null;
+  const proposalActiveId = resolveMasterId(selectedId, proposalRows.map((item) => item.id), desktop);
+  const proposalActive = proposalRows.find((item) => item.id === proposalActiveId) ?? null;
+  const detailOpen = proposalMode ? proposalActive !== null : active !== null;
 
   async function reload() {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ["apps"] }),
       queryClient.invalidateQueries({ queryKey: ["app-installs"] }),
       queryClient.invalidateQueries({ queryKey: ["user-secret-names"] }),
+      queryClient.invalidateQueries({ queryKey: ["skill-proposals"] }),
     ]);
   }
 
@@ -829,7 +854,7 @@ export function AppsPage() {
         />
       ) : null}
       <div className="master-split">
-        <div className={active ? "work-master has-detail" : "work-master"} ref={masterReturn.master} tabIndex={-1}>
+        <div className={detailOpen ? "work-master has-detail" : "work-master"} ref={masterReturn.master} tabIndex={-1}>
           <form role="search" className="master-tools" onSubmit={(event) => event.preventDefault()}>
             <label className="grid gap-1 text-sm" htmlFor="apps-search">
               搜索应用
@@ -849,6 +874,7 @@ export function AppsPage() {
                   ["catalog", "目录"],
                   ["private", "我的"],
                   ["installed", "已安装"],
+                  ["proposals", `待审提议${proposals.data ? ` ${proposals.data.pendingCount}` : ""}`],
                 ] as const).map(([id, label]) => (
                   <button key={id} className={chipClass(filter === id)} data-testid={`apps-filter-${id}`} type="button" aria-pressed={filter === id} onClick={() => setFilter(id)}>
                     {label}
@@ -862,6 +888,34 @@ export function AppsPage() {
             </div>
           </form>
           {visible.length === 0 ? (
+            proposalMode ? (
+              proposalRows.length === 0 ? (
+                <div className="rounded-xl border border-line bg-surface px-4 py-8 text-sm text-secondary">没有待审提议。</div>
+              ) : (
+                <ul className="master-list" aria-label="技能提议">
+                  {proposalRows.map((item) => (
+                    <li key={item.id}>
+                      <button
+                        className={`app-row min-h-11 w-full text-left ${proposalActive?.id === item.id ? "is-selected border-primary bg-active" : "border-line bg-surface hover:bg-hover"}`}
+                        type="button"
+                        data-testid="skill-proposal-row"
+                        aria-pressed={desktop ? proposalActiveId === item.id : undefined}
+                        onClick={(event) => {
+                          masterReturn.remember(event.currentTarget);
+                          setSelectedId(item.id);
+                        }}
+                      >
+                        <span className="app-row-title">
+                          <span className="app-row-name">{item.skillName}</span>
+                          <span className="app-row-badge">{proposalStateText(item.state)}</span>
+                        </span>
+                        <span className="app-row-meta">{item.botName}</span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )
+            ) : (
             <div className="rounded-xl border border-line bg-surface px-4 py-8 text-sm text-secondary">
               <p>{rows.length === 0 ? "目录还是空的。" : "没有匹配的应用。"}</p>
               {rows.length === 0 ? (
@@ -870,6 +924,7 @@ export function AppsPage() {
                 <button className={`${appGhostClass} mt-4`} type="button" onClick={() => { setFilter("all"); setQuery(""); }}>清除筛选</button>
               )}
             </div>
+            )
           ) : (
             <ul className="master-list" aria-label="应用列表">
               {visible.map((row) => (
@@ -896,8 +951,10 @@ export function AppsPage() {
             </ul>
           )}
         </div>
-        <div className={active ? "min-w-0" : "master-empty"}>
-          {active ? (
+        <div className={detailOpen ? "min-w-0" : "master-empty"}>
+          {proposalMode && proposalActive ? (
+            <SkillProposalDetail key={proposalActive.id} id={proposalActive.id} onChanged={reload} onClose={closeDetail} />
+          ) : active ? (
             <AppDetail
               key={active.id}
               row={active}
@@ -1339,6 +1396,18 @@ function AppDetail({
         <button className={`${appGhostClass} master-back mb-3`} type="button" onClick={onClose}>返回</button>
         <h2 ref={headingRef} tabIndex={-1} className="break-all text-xl font-semibold">{row.name}</h2>
         <p className="mt-1 text-sm text-muted">{cardSubtitle(row)}</p>
+        {row.skillOrigin ? (
+          <p className="mt-1 break-all text-sm text-secondary" data-testid="app-skill-origin">
+            {row.skillOrigin.kind === "proposal" ? "来自技能提议" : "来自目录"}
+            {row.skillOrigin.botName ? ` · ${row.skillOrigin.botName}` : ""}
+            {row.skillOrigin.botId && row.skillOrigin.conversationId ? (
+              <>
+                {" "}
+                <Link to="/b/$botId" params={{ botId: row.skillOrigin.botId }} search={{ conversationId: row.skillOrigin.conversationId }}>来源对话</Link>
+              </>
+            ) : null}
+          </p>
+        ) : null}
       </div>
       {!row.inCatalog ? (
         <p className="text-sm text-secondary">这个应用不在你的目录里，通常是管理员推送，或版本已经下架。</p>
@@ -1351,6 +1420,7 @@ function AppDetail({
           {appErrorText(install.error) ? <p className="mt-1 text-danger">失败原因：{appErrorText(install.error)}</p> : null}
         </div>
       ) : null}
+      {install && install.state !== "removed" ? <InstallBotPicker installId={install.id} /> : null}
       <div className="flex flex-wrap gap-2">
         {showInstall ? (
           <button

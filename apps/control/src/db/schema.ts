@@ -467,6 +467,9 @@ export const appVersions = sqliteTable("app_versions", {
   recommended: integer("recommended", { mode: "boolean" }).notNull().default(false),
   importantNote: text("important_note"),
   importantAt: text("important_at"),
+  sourceProposalId: text("source_proposal_id"),
+  sourceBotId: text("source_bot_id"),
+  sourceTaskId: text("source_task_id"),
   createdAt: text("created_at").notNull(),
 });
 
@@ -700,6 +703,44 @@ export const appPublishRequests = sqliteTable(
     decidedAt: text("decided_at"),
   },
   (table) => [index("app_publish_requests_version_idx").on(table.appVersionId, table.state)],
+);
+
+/** 技能草稿。批准前只在控制面，不写机器、不进安装。 */
+export const skillProposals = sqliteTable(
+  "skill_proposals",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id),
+    botId: text("bot_id")
+      .notNull()
+      .references(() => bots.id),
+    taskId: text("task_id")
+      .notNull()
+      .references(() => tasks.id),
+    conversationId: text("conversation_id")
+      .notNull()
+      .references(() => conversations.id),
+    skillName: text("skill_name").notNull(),
+    description: text("description").notNull(),
+    contentMarkdown: text("content_markdown").notNull(),
+    note: text("note").notNull(),
+    baseVersionId: text("base_version_id").references(() => appVersions.id),
+    suggestedBotIdsJson: text("suggested_bot_ids_json").notNull().default("[]"),
+    state: text("state").notNull(),
+    rejectReason: text("reject_reason"),
+    approvedAppId: text("approved_app_id").references(() => apps.id),
+    approvedVersionId: text("approved_version_id").references(() => appVersions.id),
+    publishRequestId: text("publish_request_id").references(() => appPublishRequests.id),
+    createdAt: text("created_at").notNull(),
+    decidedAt: text("decided_at"),
+  },
+  (table) => [
+    index("skill_proposals_user_state_created_idx").on(table.userId, table.state, table.createdAt),
+    index("skill_proposals_bot_created_idx").on(table.botId, table.createdAt),
+    index("skill_proposals_task_idx").on(table.taskId),
+  ],
 );
 
 /** 控制面上传副本。message_id 为空表示还没有被消息引用。 */

@@ -101,6 +101,8 @@ export interface SkillToolBinding {
   configValues?: () => string[];
   maskSecrets?: MaskSecrets;
   apps: PrivateAppStorage;
+  /** 返回 false 时，这个 bot 不能在提示词里看到、也不能读取该来源的技能。 */
+  sourceVisible?: (source: string | undefined) => boolean;
 }
 
 const readSchema = obj({
@@ -177,7 +179,7 @@ export function formatSkillSection(
 }
 
 export async function skillPrompt(
-  binding: Pick<SkillToolBinding, "machine" | "knownSecrets" | "configValues" | "maskSecrets">,
+  binding: Pick<SkillToolBinding, "machine" | "knownSecrets" | "configValues" | "maskSecrets" | "sourceVisible">,
   budget = SKILL_DESCRIPTION_BUDGET,
   signal?: AbortSignal,
 ): Promise<string> {
@@ -185,7 +187,7 @@ export async function skillPrompt(
   const mask = binding.maskSecrets ?? maskSecretValues;
   const secrets = binding.knownSecrets();
   const configValues = binding.configValues?.() ?? [];
-  const skills = listed.skills.map((skill) => ({
+  const skills = listed.skills.filter((skill) => binding.sourceVisible?.(skill.source) !== false).map((skill) => ({
     name: skill.name,
     description: scrubLoose(skill.description, secrets, configValues, mask),
   }));
@@ -326,6 +328,11 @@ export function skillTools(binding: SkillToolBinding): AgentTool[] {
     execute: async (_toolCallId, params, signal) => {
       const name = params.name.trim();
       if (!isSkillId(name)) throw new Error("技能名字无效");
+      if (binding.sourceVisible) {
+        const listed = await binding.machine.listSkills(signal);
+        const entry = listed.skills.find((skill) => skill.name === name);
+        if (entry && binding.sourceVisible(entry.source) === false) throw new Error("找不到这个技能");
+      }
       const result = await binding.machine.readSkill(name, signal);
       const mask = binding.maskSecrets ?? maskSecretValues;
       const secrets = binding.knownSecrets();
@@ -557,7 +564,8 @@ function parseSkillList(value: unknown): SkillListResponse {
       throw new Error("技能列表无效");
     }
     const description = "description" in item && typeof item.description === "string" ? item.description : "";
-    skills.push({ name: item.name, description });
+    const source = "source" in item && typeof item.source === "string" && skillSourceOk(item.source) ? item.source : undefined;
+    skills.push({ name: item.name, description, ...(source ? { source } : {}) });
   }
   return { skills };
 }
@@ -568,4 +576,8 @@ function parseSkillRead(name: string, value: unknown): SkillReadResponse {
   }
   const truncated = "truncated" in value && value.truncated === true;
   return { name, content: value.content, truncated };
+}
+
+function skillSourceOk(value: string): boolean {
+  return value === "user" || /^[a-z0-9](?:[a-z0-9.-]{0,62}[a-z0-9])?$/.test(value);
 }

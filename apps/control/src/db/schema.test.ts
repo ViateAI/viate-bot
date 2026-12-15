@@ -135,6 +135,7 @@ describe("schema migration", () => {
       "secrets",
       "sessions",
       "settings",
+      "skill_proposals",
       "stats_minute",
       "system_notices",
       "task_steps",
@@ -168,6 +169,8 @@ describe("schema migration", () => {
     expect(columnNames(db, "approvals")).toEqual(expect.arrayContaining(["args_hash", "consumed_at"]));
     expect(columnNames(db, "app_versions")).toContain("recommended");
     expect(columnNames(db, "app_versions")).toEqual(expect.arrayContaining(["important_note", "important_at"]));
+    expect(columnNames(db, "app_versions")).toEqual(expect.arrayContaining(["source_proposal_id", "source_bot_id", "source_task_id"]));
+    expect(columnNames(db, "skill_proposals")).toEqual(expect.arrayContaining(["content_markdown", "state", "task_id", "suggested_bot_ids_json"]));
     expect(columnNames(db, "system_notices")).toEqual(expect.arrayContaining(["user_id", "dedupe_key", "payload_json", "delivered_message_id"]));
     expect(columnNames(db, "app_installs")).toEqual(expect.arrayContaining(["installed_by_bot_id", "installed_by_bot_name"]));
     expect(columnNames(db, "bot_messages")).toEqual([

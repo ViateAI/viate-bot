@@ -44,6 +44,7 @@ import { budgetFailure, resolveTaskTokenBudget } from "../task-budget.js";
 import { AVATAR_MAX_BYTES } from "./avatar.js";
 import { readModelLimits, resolveModelLimit } from "../model-limits.js";
 import { buildSystemPrompt, formatMemorySection, installedAppsBlock, latestUserText, statusBlock } from "./prompt.js";
+import { SKILL_PROPOSAL_GUIDANCE } from "./prompt.js";
 import type { ChatHub } from "./events.js";
 import { getToolHooks } from "./hooks.js";
 import {
@@ -66,6 +67,9 @@ import { packageAppTool } from "../apps/package-app.js";
 import { describePublish, requestAppPublishTool } from "../apps/publish-request.js";
 import { markRemoteUncertain, remoteUncertain } from "./remote-uncertain.js";
 import { skillHttpMachine, skillPrompt, skillTools } from "./skill-tools.js";
+import { proposeSkillTool } from "./skill-propose-tool.js";
+import { skillSourceVisible } from "../apps/skill-proposals.js";
+import { readSkillProposalPolicy } from "../apps/skill-proposal-policy.js";
 import { machineTools } from "./tools.js";
 import { createSendFileTool } from "./file-send-tool.js";
 import { attachBotMessageCards, createSendToBotTool, openBotMessageText, recordTerminalReply, replyConversationId, type TerminalReply } from "./bot-messaging.js";
@@ -979,9 +983,14 @@ export function createChatService(deps: ChatServiceDeps) {
       );
       const catalog = catalogDeps(deps);
       const skillMachine = skillHttpMachine(endpoint);
+      const sourceVisible = (source?: string) => skillSourceVisible(deps.db, live.userId, live.botId, source);
       let skillText = "";
       try {
-        skillText = await skillPrompt({ machine: skillMachine, knownSecrets: () => broker.known(live.userId, live.id) });
+        skillText = await skillPrompt({
+          machine: skillMachine,
+          knownSecrets: () => broker.known(live.userId, live.id),
+          sourceVisible,
+        });
       } catch {
         skillText = "";
       }
@@ -1201,6 +1210,7 @@ export function createChatService(deps: ChatServiceDeps) {
           machine: skillMachine,
           knownSecrets: () => broker.known(live.userId, live.id),
           apps: privateSkillStorage(catalog, live.userId),
+          sourceVisible,
         }),
         taskMcp.inspectTool,
         taskMcp.callTool,
@@ -1247,6 +1257,18 @@ export function createChatService(deps: ChatServiceDeps) {
         scheduleDispatch: scheduleBotDispatch,
       });
       if (sendToBot) rawTools.push(sendToBot);
+      if (readSkillProposalPolicy(deps.db).enabled) {
+        rawTools.push(proposeSkillTool({
+          catalog,
+          userId: live.userId,
+          botId: live.botId,
+          taskId: live.id,
+          conversationId: live.conversationId,
+          trigger: () => chat.findTask(scope, live.id)?.trigger ?? "",
+          stepCount: () => Math.max(chat.findTask(scope, live.id)?.stepCount ?? 0, chat.maxSeq(scope, live.id)) + 1,
+          knownSecrets: () => broker.known(live.userId, live.id).map((item) => item.value),
+        }));
+      }
       seq = chat.maxSeq(scope, live.id);
       const guardedTools = rawTools.map((tool) => {
         const execute = tool.execute.bind(tool);
@@ -1421,7 +1443,7 @@ export function createChatService(deps: ChatServiceDeps) {
             bot.instructions,
             formatMemorySection(recent, matched),
             statusBlock(now(), "运行中", broker.names(live.userId)),
-          ), appsText, skillText].filter((part) => part.length > 0).join("\n\n"),
+          ), appsText, skillText, readSkillProposalPolicy(deps.db).enabled ? SKILL_PROPOSAL_GUIDANCE : ""].filter((part) => part.length > 0).join("\n\n"),
           model,
           tools: executable,
           messages: transcript,

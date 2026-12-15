@@ -178,6 +178,7 @@ type McpEntry =
 
 interface SkillFound {
   id: string;
+  source: string;
   name: string;
   description: string;
   file: string;
@@ -397,14 +398,18 @@ export function createAppRuntime(options: AppRuntimeOptions = {}): AppRuntime {
     for (const [name, list] of groups) {
       const only = list[0];
       if (list.length === 1 && only) named.push({ ...only, id: name });
-      else for (const skill of list) named.push({ ...skill, id: `${skill.id}/${name}` });
+      else for (const skill of list) named.push({ ...skill, id: `${skill.source}/${name}` });
     }
     named.sort((a, b) => a.id.localeCompare(b.id));
     return named;
   }
 
   async function listSkills(): Promise<SkillListResponse> {
-    const skills = capDescriptions((await discover()).map((skill) => ({ name: skill.id, description: skill.description })));
+    const skills = capDescriptions((await discover()).map((skill) => ({
+      name: skill.id,
+      description: skill.description,
+      source: skill.source,
+    })));
     const response: SkillListResponse = { skills };
     return response;
   }
@@ -1012,7 +1017,7 @@ async function collectDirSkills(dir: string, source: string, found: SkillFound[]
     if (!data) continue;
     const parsed = parseSkill(entry.name, data.toString("utf8"));
     if (!parsed) continue;
-    found.push({ id: source, name: parsed.name, description: parsed.description, file });
+    found.push({ id: source, source, name: parsed.name, description: parsed.description, file });
   }
 }
 
@@ -1020,10 +1025,10 @@ function capDescriptions(skills: SkillListEntry[]): SkillListEntry[] {
   let used = 0;
   return skills.map((skill) => {
     const room = SKILL_DESCRIPTION_BUDGET - used;
-    if (room <= 0) return { name: skill.name, description: "" };
+    if (room <= 0) return { name: skill.name, description: "", ...(skill.source ? { source: skill.source } : {}) };
     const description = clipUtf8(skill.description, room);
     used += Buffer.byteLength(description);
-    return { name: skill.name, description };
+    return { name: skill.name, description, ...(skill.source ? { source: skill.source } : {}) };
   });
 }
 

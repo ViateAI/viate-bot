@@ -6,6 +6,7 @@ import { appPublishRequests, appVersions, apps, bots, users } from "../db/schema
 import { ulid } from "../id.js";
 import { AUDIT_ACTIONS, M2_EVENTS } from "../m2/events.js";
 import { adminScope, type AdminScope } from "../scope.js";
+import { lineDiff } from "../agent/profile-tool.js";
 import { readPackageFiles, validatePackage, type PackageFile, type ValidatedPackage } from "./archive.js";
 import { CatalogRejected, type CatalogDeps } from "./catalog.js";
 import { packageKinds } from "./package-app.js";
@@ -35,6 +36,11 @@ export interface PublishReviewDetail {
   config: Array<{ key: string; secret: boolean }>;
   routines: Array<{ cron: string; timezone: string; prompt: string }>;
   diff: { added: string[]; removed: string[]; modified: string[] } | null;
+  requester: string;
+  bot: string | null;
+  taskId: string | null;
+  origin: "skill_proposal" | "user_package" | "upload";
+  fileDiffs: Array<{ path: string; diff: string }>;
 }
 
 export interface PublishReviewFile {
@@ -89,6 +95,12 @@ export function publishReviewDetail(deps: CatalogDeps, scope: AdminScope, reques
   const found = findRequest(deps, requestId);
   const pkg = loadPackage(found.version.archivePath, found.version.sha256);
   const previous = previousApproved(deps, found.app.id, found.version.id);
+  const previousPkg = previous ? loadPackage(previous.archivePath, previous.sha256) : undefined;
+  const diff = previousPkg ? diffFiles(previousPkg.files, pkg.files) : null;
+  const requester = deps.db.select({ name: users.name }).from(users).where(eq(users.id, found.request.requesterUserId)).get();
+  const bot = found.request.botId
+    ? deps.db.select({ name: bots.name }).from(bots).where(eq(bots.id, found.request.botId)).get()
+    : undefined;
   return {
     id: found.request.id,
     name: found.app.name,
@@ -100,7 +112,12 @@ export function publishReviewDetail(deps: CatalogDeps, scope: AdminScope, reques
     mcp: mcpServers(pkg.files),
     config: configKeys(pkg.extension),
     routines: routinesOf(pkg.extension),
-    diff: previous ? diffFiles(loadPackage(previous.archivePath, previous.sha256).files, pkg.files) : null,
+    diff,
+    requester: requester?.name ?? "",
+    bot: bot?.name ?? null,
+    taskId: found.request.taskId,
+    origin: found.version.sourceProposalId ? "skill_proposal" : found.request.botId ? "user_package" : "upload",
+    fileDiffs: diff ? textDiffs(previousPkg?.files ?? [], pkg.files, diff.modified) : [],
   };
 }
 
@@ -256,6 +273,21 @@ function diffFiles(previous: PackageFile[], current: PackageFile[]): NonNullable
   removed.sort();
   modified.sort();
   return { added, removed, modified };
+}
+
+function textDiffs(previous: PackageFile[], current: PackageFile[], modified: readonly string[]): PublishReviewDetail["fileDiffs"] {
+  const before = new Map(previous.map((file) => [file.path, file]));
+  const after = new Map(current.map((file) => [file.path, file]));
+  const diffs: PublishReviewDetail["fileDiffs"] = [];
+  for (const path of modified) {
+    const left = before.get(path);
+    const right = after.get(path);
+    if (!left || !right || left.data.includes(0) || right.data.includes(0)) continue;
+    if (left.data.length > FILE_CAP || right.data.length > FILE_CAP) continue;
+    const diff = lineDiff(left.data.toString("utf8"), right.data.toString("utf8"));
+    if (diff.length > 0) diffs.push({ path, diff });
+  }
+  return diffs;
 }
 
 function pretty(manifestJson: string): string {

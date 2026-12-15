@@ -22,6 +22,7 @@ import {
   bots,
   machines,
   secrets,
+  skillProposals,
   users,
 } from "../db/schema.js";
 import { userRepository } from "../db/users.js";
@@ -219,6 +220,13 @@ export interface UserCatalogEntry {
   version: { id: string; version: string; recommended: boolean };
   publisher: string | null;
   privateVersions: Array<{ version: string; publishState: string; reason: string | null }>;
+  skillOrigin?: {
+    kind: "proposal";
+    botId?: string;
+    botName?: string;
+    taskId?: string;
+    conversationId?: string;
+  };
 }
 
 export interface InstallView {
@@ -293,6 +301,9 @@ interface VersionRow {
   recommended: boolean;
   importantNote: string | null;
   importantAt: string | null;
+  sourceProposalId: string | null;
+  sourceBotId: string | null;
+  sourceTaskId: string | null;
   createdAt: string;
 }
 
@@ -654,10 +665,33 @@ export function listUserCatalog(deps: CatalogDeps, userId: string): UserCatalogE
       version: { id: version.id, version: version.version, recommended: version.recommended },
       publisher: item.app.source === APP_SOURCE_USER && !ownerView ? names.get(item.app.ownerUserId ?? "") ?? null : null,
       privateVersions: ownerView ? versionStates(item.versions, requests) : [],
+      ...proposalOrigin(deps.db, userId, version, ownerView),
     });
   }
   entries.sort((left, right) => left.name.localeCompare(right.name));
   return entries;
+}
+
+function proposalOrigin(
+  db: AppDatabase,
+  userId: string,
+  version: VersionRow,
+  ownerView: boolean,
+): { skillOrigin: NonNullable<UserCatalogEntry["skillOrigin"]> } | Record<string, never> {
+  if (!version.sourceProposalId) return {};
+  if (!ownerView) return { skillOrigin: { kind: "proposal" } };
+  const proposal = db.select().from(skillProposals).where(eq(skillProposals.id, version.sourceProposalId)).get();
+  if (!proposal || proposal.userId !== userId) return { skillOrigin: { kind: "proposal" } };
+  const bot = db.select({ name: bots.name }).from(bots).where(eq(bots.id, proposal.botId)).get();
+  return {
+    skillOrigin: {
+      kind: "proposal",
+      botId: proposal.botId,
+      botName: bot?.name ?? "",
+      taskId: proposal.taskId,
+      conversationId: proposal.conversationId,
+    },
+  };
 }
 
 export interface AppSearchHit {
@@ -1128,7 +1162,12 @@ export async function publishValidatedPackage(
   deps: CatalogDeps,
   actorUserId: string,
   pkg: ValidatedPackage,
-  input: { version?: string; privateUserId?: string; source?: string },
+  input: {
+    version?: string;
+    privateUserId?: string;
+    source?: string;
+    provenance?: { proposalId: string; botId: string; taskId: string };
+  },
 ): Promise<PackagePublishResult> {
   if (!deps.dataDir) throw new CatalogRejected("请求失败", 500);
   const manifestVersion = typeof pkg.manifest.version === "string" ? pkg.manifest.version : undefined;
@@ -1185,6 +1224,9 @@ export async function publishValidatedPackage(
         status: VERSION_ACTIVE,
         recommended: false,
         createdAt: stamp,
+        sourceProposalId: input.provenance?.proposalId ?? null,
+        sourceBotId: input.provenance?.botId ?? null,
+        sourceTaskId: input.provenance?.taskId ?? null,
       }).run();
     });
   } catch (error) {
