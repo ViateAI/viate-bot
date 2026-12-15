@@ -249,6 +249,7 @@ export function AdminNav() {
       <AdminTab to="/admin/settings" testId="admin-settings-link">设置</AdminTab>
       <AdminTab to="/admin/metrics" testId="admin-metrics-link">看板</AdminTab>
       <AdminTab to="/admin/audit" testId="admin-audit-link">审计</AdminTab>
+      <AdminFeedLink />
       <AdminTab to="/admin/apps" testId="admin-apps-link">应用</AdminTab>
       <AdminTab to="/admin/app-reviews" testId="admin-reviews-link">
         应用审批{pending > 0 ? <span data-testid="publish-review-badge"> {pending}</span> : null}
@@ -257,7 +258,7 @@ export function AdminNav() {
   );
 }
 
-function AdminTab({ to, testId, children }: { to: "/admin" | "/admin/machines" | "/admin/templates" | "/admin/settings" | "/admin/metrics" | "/admin/audit" | "/admin/apps" | "/admin/app-reviews"; testId: string; children: ReactNode }) {
+function AdminTab({ to, testId, children }: { to: "/admin" | "/admin/machines" | "/admin/templates" | "/admin/settings" | "/admin/metrics" | "/admin/audit" | "/admin/feed" | "/admin/apps" | "/admin/app-reviews"; testId: string; children: ReactNode }) {
   return (
     <Link
       to={to}
@@ -270,6 +271,15 @@ function AdminTab({ to, testId, children }: { to: "/admin" | "/admin/machines" |
       {children}
     </Link>
   );
+}
+
+function AdminFeedLink() {
+  const settings = useQuery({
+    queryKey: ["admin-settings"],
+    queryFn: () => api<{ feedEnabled?: boolean }>("/api/admin/settings"),
+  });
+  if (settings.data?.feedEnabled === false) return null;
+  return <AdminTab to="/admin/feed" testId="admin-feed-link">动态</AdminTab>;
 }
 
 export function AdminUsers() {
@@ -1196,6 +1206,7 @@ export function AdminSettings() {
         minTaskSteps: number;
         minContentChars: number;
       };
+      feedEnabled?: boolean;
     }>("/api/admin/settings"),
   });
   const [prompt, setPrompt] = useState("");
@@ -1240,6 +1251,8 @@ export function AdminSettings() {
       setPolicyError(error.message);
     },
   });
+  const [feedDraft, setFeedDraft] = useState<boolean | null>(null);
+  const feedOn = feedDraft ?? settings.data?.feedEnabled ?? true;
   const [allowText, setAllowText] = useState<string | null>(null);
   const [denyText, setDenyText] = useState<string | null>(null);
   const [listError, setListError] = useState("");
@@ -1287,6 +1300,14 @@ export function AdminSettings() {
     onSuccess: async () => {
       setTaskGrantDraft(null);
       await confineClient.invalidateQueries({ queryKey: ["admin-settings"] });
+    },
+  });
+  const saveFeed = useMutation({
+    mutationFn: (enabled: boolean) => api("/api/admin/feed-enabled", { method: "PUT", body: JSON.stringify({ enabled }) }),
+    onSuccess: async () => {
+      setFeedDraft(null);
+      await confineClient.invalidateQueries({ queryKey: ["admin-settings"] });
+      await confineClient.invalidateQueries({ queryKey: ["me"] });
     },
   });
   const update = useMutation({
@@ -1437,6 +1458,23 @@ export function AdminSettings() {
         <button className={button} type="button" disabled={savePolicy.isPending} onClick={() => savePolicy.mutate()}>保存技能提议策略</button>
         {policySaved ? <p className="text-sm text-ok">{policySaved}</p> : null}
         {policyError ? <p className="text-sm text-danger">{policyError}</p> : null}
+      </section>
+      <section className="grid gap-3 rounded-xl border border-line bg-surface p-4">
+        <h2 className="text-sm font-medium">动态流</h2>
+        <label className="flex items-start gap-2 text-sm">
+          <input
+            data-testid="feed-enabled"
+            className="mt-1"
+            type="checkbox"
+            checked={feedOn}
+            onChange={(event) => {
+              const enabled = event.target.checked;
+              setFeedDraft(enabled);
+              saveFeed.mutate(enabled);
+            }}
+          />
+          <span className="min-w-0">显示动态页。默认开启。关闭后主导航和管理后台都不再出现「动态」，对话、伙伴、例行任务和审批队列保持原样。</span>
+        </label>
       </section>
       <section className="grid gap-3 rounded-xl border border-line bg-surface p-4">
         <h2 className="text-sm font-medium">平台提示词</h2>

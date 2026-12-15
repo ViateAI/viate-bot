@@ -24,6 +24,7 @@ export function workPageFrame(pathname: string): string | undefined {
     case "/admin/app-reviews":
       return "work-page-wide";
     case "/approvals":
+    case "/feed":
     case "/secrets":
     case "/admin":
     case "/admin/machines":
@@ -31,6 +32,7 @@ export function workPageFrame(pathname: string): string | undefined {
     case "/admin/settings":
     case "/admin/metrics":
     case "/admin/audit":
+    case "/admin/feed":
       return "work-page";
     default:
       return undefined;

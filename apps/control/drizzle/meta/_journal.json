@@ -144,6 +144,13 @@
       "when": 1796200000000,
       "tag": "0018_skill_proposals",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "6",
+      "when": 1796300000000,
+      "tag": "0019_messages_task_id_idx",
+      "breakpoints": true
     }
   ]
 }

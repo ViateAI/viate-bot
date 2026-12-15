@@ -8,6 +8,8 @@ import { AppsPage } from "./apps-page.js";
 import { SecretsPage } from "./secrets-page.js";
 import { AdminAudit, AdminMetrics } from "./admin-metrics.js";
 import { Approvals } from "./approval.js";
+import { AdminFeedPage } from "./admin-feed.js";
+import { FeedPage, feedNavVisible } from "./feed.js";
 import { api, rememberCsrf, type Me } from "./api.js";
 import { BotSidebar } from "./bots.js";
 import { ChatPage } from "./chat.js";
@@ -71,6 +73,12 @@ const approvalsRoute = createRoute({
   component: Approvals,
 });
 
+const feedRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/feed",
+  component: FeedPage,
+});
+
 const appsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/apps",
@@ -125,6 +133,12 @@ const adminAuditRoute = createRoute({
   component: AdminAudit,
 });
 
+const adminFeedRoute = createRoute({
+  getParentRoute: () => adminRoute,
+  path: "feed",
+  component: AdminFeedPage,
+});
+
 const adminAppsRoute = createRoute({
   getParentRoute: () => adminRoute,
   path: "apps",
@@ -141,6 +155,7 @@ export const routeTree = rootRoute.addChildren([
   indexRoute,
   chatRoute,
   approvalsRoute,
+  feedRoute,
   appsRoute,
   secretsRoute,
   adminRoute.addChildren([
@@ -150,6 +165,7 @@ export const routeTree = rootRoute.addChildren([
     adminSettingsRoute,
     adminMetricsRoute,
     adminAuditRoute,
+    adminFeedRoute,
     adminAppsRoute,
     adminReviewsRoute,
   ]),
@@ -355,6 +371,11 @@ function Rail({
       <RailLink label="批准" active={pathname === "/approvals"} to="/approvals" count={pendingCount} overdue={overdue}>
         <CheckIcon />
       </RailLink>
+      {feedNavVisible(me) ? (
+        <RailLink label="动态" active={pathname === "/feed"} to="/feed" testId="feed-link">
+          <FeedIcon />
+        </RailLink>
+      ) : null}
       <RailLink label="应用" active={pathname === "/apps"} to="/apps">
         <GridIcon />
       </RailLink>
@@ -399,7 +420,7 @@ function RailLink({
   count = 0,
   overdue = false,
 }: {
-  to: "/" | "/approvals" | "/apps" | "/secrets" | "/admin";
+  to: "/" | "/approvals" | "/feed" | "/apps" | "/secrets" | "/admin";
   label: string;
   active: boolean;
   testId?: string;
@@ -465,6 +486,14 @@ function CheckIcon() {
     <svg viewBox="0 0 24 24" fill="none">
       <circle cx="12" cy="12" r="7.2" stroke="currentColor" strokeWidth="1.6" />
       <path d="m8.8 12.2 2.2 2.2 4.3-4.6" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function FeedIcon() {
+  return (
+    <svg viewBox="0 0 24 24" fill="none">
+      <path d="M5 7h14M5 12h10M5 17h7" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
     </svg>
   );
 }

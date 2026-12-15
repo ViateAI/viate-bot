@@ -43,3 +43,13 @@ export function acceptRemoteRisk(db: AppDatabase, userId: string, taskId: string
   auditRepository(db).write(adminScope(userId), ACCEPT, taskId, { taskId });
   return true;
 }
+
+/** 错误还写着未确认时，必须先有这条任务自己的确认记录，重试才放行。 */
+export function remoteRetryBlocked(db: AppDatabase, userId: string, taskId: string, error: string | null): boolean {
+  if (error !== "remote_unconfirmed") return false;
+  if (openMark(db, userId, taskId)) return true;
+  const accepted = db.$client
+    .prepare("select 1 as ok from events where user_id=? and type=? and json_extract(attrs_json, '$.taskId')=? limit 1")
+    .get(userId, ACCEPT, taskId);
+  return !accepted;
+}

@@ -170,16 +170,20 @@ export const conversations = sqliteTable("conversations", {
   updatedAt: text("updated_at").notNull(),
 });
 
-export const messages = sqliteTable("messages", {
-  id: text("id").primaryKey(),
-  conversationId: text("conversation_id")
-    .notNull()
-    .references(() => conversations.id),
-  role: text("role").notNull(),
-  contentJson: text("content_json").notNull(),
-  taskId: text("task_id"),
-  createdAt: text("created_at").notNull(),
-});
+export const messages = sqliteTable(
+  "messages",
+  {
+    id: text("id").primaryKey(),
+    conversationId: text("conversation_id")
+      .notNull()
+      .references(() => conversations.id),
+    role: text("role").notNull(),
+    contentJson: text("content_json").notNull(),
+    taskId: text("task_id"),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [index("messages_task_id_idx").on(table.taskId)],
+);
 
 export const tasks = sqliteTable("tasks", {
   id: text("id").primaryKey(),

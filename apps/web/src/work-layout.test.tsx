@@ -14,6 +14,8 @@ const pageSources = [
   "admin-reviews.tsx",
   "admin.tsx",
   "approval.tsx",
+  "feed.tsx",
+  "admin-feed.tsx",
   "admin-metrics.tsx",
 ];
 

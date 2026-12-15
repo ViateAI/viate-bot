@@ -49,6 +49,7 @@ export interface Me {
   isAdmin: boolean;
   provisioned: boolean;
   showProcess: boolean;
+  feedEnabled?: boolean;
   allowSelfServe?: boolean;
   allowNewBot?: boolean;
   csrf: string;

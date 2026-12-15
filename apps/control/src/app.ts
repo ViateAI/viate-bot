@@ -29,6 +29,7 @@ import { registerOpsRoutes } from "./ops/routes.js";
 import { reconcileMachineApps, registerCatalogRoutes } from "./apps/catalog.js";
 import { registerSkillProposalRoutes } from "./apps/skill-proposals.js";
 import { registerApprovalRoutes } from "./approvals/routes.js";
+import { registerFeedRoutes } from "./feed/routes.js";
 import { createUserFlights, type UserFlights } from "./screen/flight.js";
 import { createScreenInputDrain } from "./screen/input-drain.js";
 import { createTakeoverLeases, type TakeoverLeases } from "./screen/leases.js";
@@ -270,6 +271,13 @@ export function buildApp(ctx: ControlContext, options: AppOptions = {}) {
   registerApprovalRoutes(app, {
     db,
     gate: chat.approvalGate,
+  });
+  registerFeedRoutes(app, {
+    db,
+    now,
+    listPending: (userId) => chat.approvalGate.listPending(userId),
+    liveRun: (taskId) => tasks.get(taskId),
+    chat,
   });
   const enqueueRoutine = (work: { userId: string; botId: string; prompt: string; runId: string }) => {
     try {

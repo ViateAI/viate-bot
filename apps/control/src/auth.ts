@@ -15,6 +15,7 @@ import { decrypt, encrypt } from "./crypto.js";
 import type { AppDatabase } from "./db/index.js";
 import { quotaRepository } from "./db/quotas.js";
 import { userShowsProcess } from "./agent/process-detail.js";
+import { feedEnabled } from "./feed/enabled.js";
 import { sessionRepository } from "./db/sessions.js";
 import { LoginRejected, acceptIdentity } from "./login.js";
 import { newTransaction } from "./oidc.js";
@@ -150,6 +151,7 @@ export function registerAuth(app: FastifyInstance, deps: AuthDeps): void {
       isAdmin: user.isAdmin,
       provisioned: quotaRepository(deps.db).find(userScope(user.id)) !== undefined,
       showProcess: userShowsProcess(deps.db, userScope(user.id)),
+      feedEnabled: feedEnabled(deps.db),
       allowSelfServe: deps.config.allowSelfServe,
       allowNewBot: deps.config.allowNewBot,
       csrf: resolved.session.csrf,
