@@ -26,7 +26,7 @@ import { memoryTools } from "./memory-tools.js";
 import type { TakeoverLeases } from "../screen/leases.js";
 import { trackExecution, type UserFlights } from "../screen/flight.js";
 import { M2_EVENTS, terminalErrorClass } from "../m2/events.js";
-import { argsHash, READ_ONLY_TOOLS } from "../m2/risk.js";
+import { argsHash, GOAL_INSPECT_TOOLS, READ_ONLY_TOOLS } from "../m2/risk.js";
 import type { ApprovalMeta } from "../approvals/consequence.js";
 import { revokeTaskGrants } from "../approvals/task-grants.js";
 import { notifyTaskSettled } from "../notify/index.js";
@@ -70,6 +70,9 @@ import { skillHttpMachine, skillPrompt, skillTools } from "./skill-tools.js";
 import { proposeSkillTool } from "./skill-propose-tool.js";
 import { skillSourceVisible } from "../apps/skill-proposals.js";
 import { readSkillProposalPolicy } from "../apps/skill-proposal-policy.js";
+import { goalService, minNonZeroBudget } from "../goals/service.js";
+import { buildExecutionPrompt, GOAL_AGENT_GUIDANCE, GOAL_INSPECT_GUIDANCE } from "../goals/prompt.js";
+import { goalInspectTools, listGoalsTool, proposeGoalTool } from "../goals/tools.js";
 import { machineTools } from "./tools.js";
 import { createSendFileTool } from "./file-send-tool.js";
 import { attachBotMessageCards, createSendToBotTool, openBotMessageText, recordTerminalReply, replyConversationId, type TerminalReply } from "./bot-messaging.js";
@@ -285,6 +288,22 @@ function storeTerminal(
     if (task.trigger === "routine") {
       noteRoutineSettled(db, taskId, {
         state,
+        error,
+        endedAt: now.toISOString(),
+        usageJson: patch?.usageJson !== undefined ? patch.usageJson : task.usageJson,
+      });
+    }
+    if (task.trigger === "goal_inspect") {
+      goalService(db).finalizeInspectionForTask(taskId, {
+        taskState: state,
+        error,
+        endedAt: now.toISOString(),
+        usageJson: patch?.usageJson !== undefined ? patch.usageJson : task.usageJson,
+      });
+    }
+    if (task.trigger === "goal_execute") {
+      goalService(db).applyExecutionResult(taskId, {
+        taskState: state,
         error,
         endedAt: now.toISOString(),
         usageJson: patch?.usageJson !== undefined ? patch.usageJson : task.usageJson,
@@ -508,6 +527,30 @@ export function createChatService(deps: ChatServiceDeps) {
       publishTask(input.userId, conversation.id, task.id);
       pump();
       return task.id;
+    },
+    enqueueGoalInspect(input: { userId: string; botId: string; inspectionId: string; prompt: string }): string {
+      if (deletingBots.has(input.botId) || chat.systemBotBusy(input.botId)) throw new ChatError("这个 bot 还有未完成的任务", 409);
+      const scope = userScope(input.userId);
+      const bot = botRepository(deps.db).findById(scope, input.botId);
+      if (!bot) throw new ChatError("找不到 bot", 404);
+      const conversation = openGoalConversation(scope, bot, "主动巡检");
+      const task = chat.insertTask(scope, {
+        id: ulid(),
+        botId: bot.id,
+        conversationId: conversation.id,
+        trigger: "goal_inspect",
+      });
+      if (!task) throw new ChatError("找不到 bot", 404);
+      persistUser(scope, conversation.id, userMessage(input.prompt, now()), task.id);
+      goalService(deps.db).attachInspectionTask(input.inspectionId, task.id);
+      queue.push({ id: task.id, botId: bot.id, userId: input.userId, conversationId: conversation.id });
+      remember(input.userId);
+      publishTask(input.userId, conversation.id, task.id);
+      pump();
+      return task.id;
+    },
+    enqueueGoalExecute(input: { userId: string; botId: string; proposalId: string }): string {
+      return enqueueGoalExecuteTask(input);
     },
     enqueueWebhook(input: { userId: string; botId: string; name: string; template: string; payload: string }): string {
       if (deletingBots.has(input.botId)) throw new ChatError("找不到 bot", 404);
@@ -821,6 +864,41 @@ export function createChatService(deps: ChatServiceDeps) {
     return created;
   }
 
+  function openGoalConversation(scope: UserScope, bot: BotRecord, title: string): ConversationRecord {
+    const created = chat.insertConversation(scope, { id: ulid(), botId: bot.id, title });
+    if (!created) throw new ChatError("找不到 bot", 404);
+    return created;
+  }
+
+  function enqueueGoalExecuteTask(input: { userId: string; botId: string; proposalId: string }): string {
+    const scope = userScope(input.userId);
+    const bot = botRepository(deps.db).findById(scope, input.botId);
+    if (!bot) throw new ChatError("找不到 bot", 404);
+    const goals = goalService(deps.db);
+    const proposal = goals.getProposal(input.userId, input.proposalId);
+    if (!proposal || proposal.botId !== input.botId) throw new ChatError("找不到提案", 404);
+    const goal = goals.getGoal(input.userId, proposal.goalId);
+    if (!goal) throw new ChatError("找不到目标", 404);
+    const auto = proposal.status === "auto_executed";
+    const prompt = buildExecutionPrompt({ goal, proposal, auto });
+    const title = `目标推进：${proposal.headline}`;
+    const conversation = openGoalConversation(scope, bot, title.length > 60 ? `${title.slice(0, 59)}…` : title);
+    const task = chat.insertTask(scope, {
+      id: ulid(),
+      botId: bot.id,
+      conversationId: conversation.id,
+      trigger: "goal_execute",
+    });
+    if (!task) throw new ChatError("找不到 bot", 404);
+    goals.attachExecuteTask(input.userId, proposal.id, task.id);
+    persistUser(scope, conversation.id, userMessage(prompt, now()), task.id);
+    queue.push({ id: task.id, botId: bot.id, userId: input.userId, conversationId: conversation.id });
+    remember(input.userId);
+    publishTask(input.userId, conversation.id, task.id);
+    pump();
+    return task.id;
+  }
+
   function pump(): void {
     if (pumping) {
       pumpAgain = true;
@@ -893,7 +971,12 @@ export function createChatService(deps: ChatServiceDeps) {
       let usage: Partial<GatewayTask> & { totalTokens?: number } = {};
       try { usage = JSON.parse(previous?.usageJson ?? "{}") ?? {}; } catch { /* Older tasks may have no snapshot. */ }
       live.lengthContinuations = usage.lengthContinuations ?? 0;
-      const tokenBudget = usage.tokenBudget ?? resolveTaskTokenBudget(deps.db, live.userId, deps.config.taskTokenBudget);
+      const goalSvc = goalService(deps.db);
+      const taskTrigger = previous?.trigger ?? "user";
+      const baseTokenBudget = usage.tokenBudget ?? resolveTaskTokenBudget(deps.db, live.userId, deps.config.taskTokenBudget);
+      const tokenBudget = taskTrigger === "goal_inspect"
+        ? minNonZeroBudget(goalSvc.getSettings(live.userId, live.botId)?.inspectTokenBudget ?? 12000, baseTokenBudget)
+        : baseTokenBudget;
       const restored = restoreActive(typeof usage.activeMs === "number" && Number.isFinite(usage.activeMs) ? usage.activeMs : 0, now().getTime());
       const startedAt = previous?.startedAt ?? now().toISOString();
       chat.updateTask(scope, live.id, { state: "running", startedAt, error: null });
@@ -1269,6 +1352,73 @@ export function createChatService(deps: ChatServiceDeps) {
           knownSecrets: () => broker.known(live.userId, live.id).map((item) => item.value),
         }));
       }
+      const goalSettings = goalSvc.getSettings(live.userId, bot.id);
+      if (taskTrigger === "goal_inspect") {
+        const inspection = deps.db.$client
+          .prepare("select id from goal_inspections where task_id=? and user_id=? and bot_id=?")
+          .get(live.id, live.userId, bot.id) as { id: string } | undefined;
+        if (!inspection) throw new Error("找不到巡检记录");
+        const inspectMachineTools = machineTools(files, {
+          confined: settingsRepository(deps.db).fsConfine(),
+          confineNow: () => settingsRepository(deps.db).fsConfine(),
+          confinePolicyNow: () => {
+            const config = settingsRepository(deps.db).fsConfineConfig();
+            return { allow: config.allow, deny: config.deny };
+          },
+        }).filter((tool) => GOAL_INSPECT_TOOLS[tool.name] === true);
+        const inspectMemoryTools = memoryTools({
+          knownSecrets: () => broker.known(live.userId, live.id),
+          save: () => {
+            throw new Error("主动巡检只读，不能保存记忆");
+          },
+          search: (text) => memoryStore.search(scope, bot.id, text, 5) ?? [],
+          remove: () => false,
+        }).filter((tool) => GOAL_INSPECT_TOOLS[tool.name] === true);
+        rawTools.splice(
+          0,
+          rawTools.length,
+          ...inspectMachineTools,
+          ...inspectMemoryTools,
+          ...listGoalsTool({ list: () => goalSvc.listGoals(live.userId, bot.id) ?? [] }),
+          ...goalInspectTools({
+            list: () => goalSvc.listGoals(live.userId, bot.id) ?? [],
+            submit: (submission) => {
+              const result = goalSvc.submitProposal({
+                userId: live.userId,
+                botId: bot.id,
+                taskId: live.id,
+                inspectionId: inspection.id,
+                submission,
+                now: now(),
+              });
+              if (result.ok) return { ok: true, proposal: result.proposal, auto: result.auto };
+              return { ok: false, reason: result.reason, message: result.message };
+            },
+            enqueueExecute: (proposalId) => {
+              try {
+                return enqueueGoalExecuteTask({ userId: live.userId, botId: live.botId, proposalId });
+              } catch (error) {
+                goalSvc.markAutoExecutedFailedToPending(live.userId, proposalId);
+                throw error;
+              }
+            },
+            finish: ({ state, reason }) =>
+              goalSvc.finishInspection({
+                userId: live.userId,
+                inspectionId: inspection.id,
+                taskId: live.id,
+                state,
+                ...(reason !== undefined ? { skipReason: reason } : {}),
+                now: now(),
+              }),
+          }),
+        );
+      } else if (goalSettings?.proactiveGoalsEnabled) {
+        rawTools.push(
+          ...listGoalsTool({ list: () => goalSvc.listGoals(live.userId, bot.id) ?? [] }),
+          ...proposeGoalTool({ propose: (input) => goalSvc.proposeGoalFromBot(live.userId, bot.id, live.id, input, now()) }),
+        );
+      }
       seq = chat.maxSeq(scope, live.id);
       const guardedTools = rawTools.map((tool) => {
         const execute = tool.execute.bind(tool);
@@ -1353,6 +1503,9 @@ export function createChatService(deps: ChatServiceDeps) {
           live.failReason = overBudget;
           return { block: true, reason: overBudget, terminate: true };
         }
+        if ((chat.findTask(scope, live.id)?.trigger ?? taskTrigger) === "goal_inspect" && !GOAL_INSPECT_TOOLS[context.toolCall.name]) {
+          return { block: true, reason: "主动巡检只读，已拒绝其他工具" };
+        }
         const boundName = context.toolCall.name === "install_mcp" || context.toolCall.name === "propose_approval_rule" ? context.toolCall.name : undefined;
         const installHash = boundName ? argsHash(boundName, context.args) : undefined;
         if (context.toolCall.name === "install_mcp") {
@@ -1436,6 +1589,9 @@ export function createChatService(deps: ChatServiceDeps) {
         config: app.config,
       })));
       const agentHolder: { agent?: Agent } = {};
+      const goalGuidance = taskTrigger === "goal_inspect"
+        ? GOAL_INSPECT_GUIDANCE
+        : goalSettings?.proactiveGoalsEnabled ? GOAL_AGENT_GUIDANCE : "";
       const agent = new Agent({
         initialState: {
           systemPrompt: [buildSystemPrompt(
@@ -1443,7 +1599,7 @@ export function createChatService(deps: ChatServiceDeps) {
             bot.instructions,
             formatMemorySection(recent, matched),
             statusBlock(now(), "运行中", broker.names(live.userId)),
-          ), appsText, skillText, readSkillProposalPolicy(deps.db).enabled ? SKILL_PROPOSAL_GUIDANCE : ""].filter((part) => part.length > 0).join("\n\n"),
+          ), appsText, skillText, readSkillProposalPolicy(deps.db).enabled ? SKILL_PROPOSAL_GUIDANCE : "", goalGuidance].filter((part) => part.length > 0).join("\n\n"),
           model,
           tools: executable,
           messages: transcript,

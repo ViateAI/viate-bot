@@ -6,7 +6,7 @@ import { emitOps, opsMinutes } from "../ops/rollup.js";
 import type { AppDatabase } from "../db/index.js";
 import { ulid } from "../id.js";
 import { AUDIT_ACTIONS, M2_EVENTS } from "../m2/events.js";
-import { argsHash, canonicalJson, classifyTool, READ_ONLY_TOOLS, readBotSettings, skipsApproval } from "../m2/risk.js";
+import { argsHash, canonicalJson, classifyTool, GOAL_INSPECT_TOOLS, READ_ONLY_TOOLS, readBotSettings, skipsApproval } from "../m2/risk.js";
 import { adminScope, userScope } from "../scope.js";
 import { profileForbidden, profileNeedsApproval } from "../agent/profile-tool.js";
 import { proposalError } from "./propose-tool.js";
@@ -18,6 +18,7 @@ import {
   DEFAULT_GRANT_TTL_SEC,
   deriveGrantScope,
   MAX_GRANT_TTL_SEC,
+  needsManualApproval,
   type ApprovalMeta,
   type GrantScope,
 } from "./consequence.js";
@@ -240,9 +241,15 @@ export function createApprovalGate(options: ApprovalGateOptions): ApprovalGate {
       if (!bot) return { block: true, reason: "找不到任务" };
       const untrusted = bot.trigger === "bot_message" || bot.trigger === "webhook";
       const name = context.toolCall.name;
+      if (bot.trigger === "goal_inspect" && !GOAL_INSPECT_TOOLS[name]) {
+        return { block: true, reason: "主动巡检只允许只读准备和提案工具，已拒绝其他工具" };
+      }
       const settings = readBotSettings(bot.settings_json);
       const risky = typeof options.riskyToolNames === "function" ? options.riskyToolNames(bot.id) : options.riskyToolNames;
       const category = classifyTool(name, context.args, risky);
+      // goal_execute 可以跳过提案确认，但高后果/受控写操作仍必须用户本人审批，无视免审批设置和自动规则。
+      const forceApproval = bot.trigger === "goal_execute" && category !== undefined
+        && needsManualApproval(consequenceFor(bot.id, name, context.args, untrusted).consequence);
       if (name === "mcp_call" && (!stringField(context.args, "app") || !stringField(context.args, "tool"))) {
         return { block: true, reason: "mcp_call 需要 app 和 tool" };
       }
@@ -258,7 +265,7 @@ export function createApprovalGate(options: ApprovalGateOptions): ApprovalGate {
       if (name === "propose_approval_rule") {
         const problem = proposalError(context.args);
         if (problem) return { block: true, reason: problem };
-      } else if (!untrusted && settings.approveNone && name !== "request_app_publish") {
+      } else if (!untrusted && settings.approveNone && !forceApproval && name !== "request_app_publish") {
         const gated = name === "update_bot_profile" ? profileNeedsApproval(context.args) : Boolean(category);
         if (gated) {
           auditRepository(options.db).write(adminScope(bot.user_id), "approval.skip_all", bot.id, { note: "全部免审批", taskId, tool: name });
@@ -266,10 +273,10 @@ export function createApprovalGate(options: ApprovalGateOptions): ApprovalGate {
         }
         return undefined;
       }
-      if (name === "update_bot_profile" && !profileNeedsApproval(context.args)) return undefined;
-      if (!category || (!untrusted && skipsApproval(category, settings))) return undefined;
-      if (!untrusted && autoRule(taskId, bot.id, bot.user_id, name, context.args, category)) return undefined;
-      if (!untrusted && category === "browser" && name !== "browser_open") {
+      if (name === "update_bot_profile" && !profileNeedsApproval(context.args) && !forceApproval) return undefined;
+      if (!forceApproval && (!category || (!untrusted && skipsApproval(category, settings)))) return undefined;
+      if (!forceApproval && !untrusted && autoRule(taskId, bot.id, bot.user_id, name, context.args, category)) return undefined;
+      if (!forceApproval && !untrusted && category === "browser" && name !== "browser_open") {
         const rules = approvalRuleRepository(options.db).active(userScope(bot.user_id), bot.id);
         if (rules.some((rule) => rule.category === "browser")) {
           const page = await options.browserUrl?.(taskId, name, context.args);
@@ -295,7 +302,7 @@ export function createApprovalGate(options: ApprovalGateOptions): ApprovalGate {
         }
       }
       if (!id) {
-        if (!untrusted && taskGrantsEnabled(options.db, bot.settings_json)) {
+        if (!forceApproval && !untrusted && taskGrantsEnabled(options.db, bot.settings_json)) {
           const storedGrant = db.prepare("select 1 as n from task_approval_grants where task_id=? and revoked_at is null limit 1").get(taskId);
           if (storedGrant) {
             const page = name === "browser_open"

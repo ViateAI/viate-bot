@@ -14,7 +14,7 @@ const review = { id: "first", name: "alpha", version: "1.0.0", kinds: ["MCP"], r
 const catalog = [first, second, ...Array.from({ length: 22 }, (_, i) => ({ id: `tool-${i}`, name: `tool-${String(i).padStart(2, "0")}`, visibility: "private" }))]
   .map((app) => ({ ...app, source: "catalog", version: { id: `v-${app.id}`, version: "1.0.0", recommended: true } }));
 
-async function fixtures(page: Page, options: { meStatus?: number; isAdmin?: boolean; emptySecrets?: boolean } = {}) {
+async function fixtures(page: Page, options: { meStatus?: number; isAdmin?: boolean; emptySecrets?: boolean; goals?: boolean } = {}) {
   let adminApps = [first, second];
   let catalogApps = catalog;
   let failApps = false;
@@ -48,6 +48,113 @@ async function fixtures(page: Page, options: { meStatus?: number; isAdmin?: bool
     }
     if (path === "/api/admin/app-reviews/first") return send({ ...review, manifest: "{}", note: "测试说明", sha256: "a".repeat(64), files: [], mcp: [], config: [], routines: [], diff: null });
     if (path === "/api/approvals") return send({ approvals: [{ id: "tool-approval", taskId: "test-task", tool: "mcp_call", args: { tool: "search" } }] });
+    if (path === "/api/bots") {
+      return send(options.goals
+        ? { bots: [{ id: "b1", name: "文件伙伴", bio: "整理报告与附件", instructions: "", avatar: null, model: "test", primary: true, activity: null }] }
+        : {});
+    }
+    if (path === "/api/goals" && options.goals) {
+      return send({
+        goals: [
+          {
+            id: "goal-1",
+            botId: "b1",
+            title: "三个月内上线独立博客并持续更新",
+            description: "先整理已有文章，再确定发布节奏，每周至少更新一篇并复盘阅读数据。".repeat(2),
+            status: "active",
+            proactiveEnabled: true,
+            dueAt: "2027-03-01T00:00:00.000Z",
+            lastProgressSummary: "已经整理三篇待发文章，列出发布前检查清单。".repeat(2),
+            lastProgressAt: stamp,
+            sourceTaskId: null,
+            lastInspectedAt: stamp,
+            createdAt: stamp,
+            updatedAt: stamp,
+          },
+          {
+            id: "goal-2",
+            botId: "b1",
+            title: "伙伴提议的新目标：每周拍一组照片",
+            description: "从对话里提议，等待用户确认后才参与巡检。",
+            status: "draft",
+            proactiveEnabled: false,
+            dueAt: null,
+            lastProgressSummary: "",
+            lastProgressAt: null,
+            sourceTaskId: "task-source",
+            lastInspectedAt: null,
+            createdAt: stamp,
+            updatedAt: stamp,
+          },
+        ],
+        proposals: [
+          {
+            id: "prop-1",
+            goalId: "goal-1",
+            goalTitle: "三个月内上线独立博客并持续更新",
+            triggerKind: "opportunity",
+            headline: "先整理发布清单并检查桌面端排版",
+            whyNow: "对话已经安静一段时间，目标到了回看节奏，适合先做只读准备。",
+            prepSummary: "已梳理三篇待发文章、发布步骤和待确认的封面图片清单。超长内容用来确认窄屏不会横向溢出。".repeat(2),
+            actionPrompt: "按清单完成发布前检查，并输出一份待确认的发布顺序。",
+            status: "pending",
+            userDirection: null,
+            executeTaskId: null,
+            decidedAt: null,
+            createdAt: stamp,
+          },
+          {
+            id: "prop-2",
+            goalId: "goal-1",
+            goalTitle: "三个月内上线独立博客并持续更新",
+            triggerKind: "stalled",
+            headline: "整理发布素材并完成发布前检查",
+            whyNow: "目标停滞超过阈值，适合先补齐发布前检查。",
+            prepSummary: "已整理素材目录和桌面端排版检查项。",
+            actionPrompt: "整理素材并输出发布前检查结果。",
+            status: "redirected",
+            userDirection: "先只检查桌面端",
+            executeTaskId: "task-exec",
+            decidedAt: stamp,
+            createdAt: stamp,
+            execution: {
+              taskId: "task-exec",
+              state: "succeeded",
+              error: null,
+              elapsedMs: 5000,
+              totalTokens: 120,
+              tokenBudget: 400,
+              costUsd: "0.25",
+              resultSummary: "已完成发布前检查，下一步可以定稿。",
+            },
+          },
+        ],
+        policies: [
+          { id: "pol-1", goalId: null, mode: "never", scopeLabel: "融资和报价话题永不主动提", matchJson: JSON.stringify({ topics: ["融资", "报价"] }), revokedAt: null, createdAt: stamp },
+          { id: "pol-2", goalId: "goal-1", mode: "auto", scopeLabel: "整理资料可以直接开始", matchJson: JSON.stringify({ topics: ["整理资料"] }), revokedAt: null, createdAt: stamp },
+        ],
+        inspections: [
+          { id: "ins-1", triggerSource: "schedule", taskId: "task-i", state: "proposed", skipReason: null, proposalId: "prop-1", startedAt: stamp, endedAt: stamp, tokensUsed: 320 },
+          { id: "ins-2", triggerSource: "manual", taskId: "task-j", state: "budget_stopped", skipReason: "budget_exhausted", proposalId: null, startedAt: stamp, endedAt: stamp, tokensUsed: 12000 },
+        ],
+        settings: {
+          botId: "b1",
+          userId: "u1",
+          proactiveGoalsEnabled: true,
+          dailyInspectionLimit: 12,
+          minIntervalMinutes: 60,
+          quietMinutes: 120,
+          inspectTokenBudget: 12000,
+          dailyProposalLimit: 3,
+          dndStart: "23:00",
+          dndEnd: "08:00",
+          timezone: "Asia/Shanghai",
+          stallHours: 72,
+          dueSoonHours: 72,
+          updatedAt: stamp,
+        },
+      });
+    }
     if (path === "/api/secrets") return send({ secrets });
     if (path.startsWith("/api/secrets/")) {
       const name = path.slice("/api/secrets/".length);
@@ -383,6 +490,39 @@ const cases = {
         assert.equal(await card.locator("details").count(), 0);
         await noOverflow(page);
         if (dir) await page.screenshot({ path: join(dir, `approval-${width}-${theme}.png`), animations: "disabled" });
+      }
+    }
+  },
+
+  async "goals page, policy controls, and pending proposal card fit narrow and wide layouts in both themes"(page: Page, baseURL: string) {
+    await fixtures(page, { isAdmin: false, goals: true });
+    const shots = process.env.VB_E2E_SHOTS;
+    const dir = shots ? join(shots, "goals") : undefined;
+    if (dir) mkdirSync(dir, { recursive: true });
+    const widths = [375, 768, 1280, 1920];
+    for (const width of widths) {
+      const height = width === 375 ? 812 : width === 768 ? 900 : width === 1280 ? 800 : 1080;
+      await page.setViewportSize({ width, height });
+      for (const theme of ["light", "dark"]) {
+        await page.goto(`${baseURL}/goals`);
+        await visible(page.getByTestId("goals-page"));
+        await visible(page.getByTestId("goal-settings"));
+        await visible(page.getByTestId("goal-card").first());
+        const pendingCard = page.locator('[data-testid="proposal-card"][data-status="pending"]');
+        await visible(pendingCard);
+        await visible(page.getByTestId("goal-policies"));
+        const themeSwitch = page.getByRole("button", { name: theme === "dark" ? "夜航" : "晨雾", exact: true });
+        if (await themeSwitch.isVisible()) await themeSwitch.click();
+        assert.equal(await page.locator("html").getAttribute("data-theme"), theme);
+        for (const label of ["批准", "改方向", "不用"]) {
+          const button = pendingCard.getByRole("button", { name: label, exact: true });
+          await visible(button);
+          const box = await button.boundingBox();
+          assert.ok(box && box.height >= 44, `${label} 按钮高度应可点击`);
+        }
+        await visible(page.locator('[data-testid="proposal-card"][data-status="redirected"]').getByTestId("proposal-execution"));
+        await noOverflow(page);
+        if (dir) await page.screenshot({ path: join(dir, `goals-${width}-${theme}.png`), animations: "disabled" });
       }
     }
   },

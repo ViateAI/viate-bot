@@ -19,6 +19,18 @@ const FORBIDDEN = new Set([
   "text",
   "token",
   "value",
+  "goaltitle",
+  "goalbody",
+  "goaldescription",
+  "proposal",
+  "headline",
+  "whynow",
+  "prepsummary",
+  "actionprompt",
+  "direction",
+  "topic",
+  "topics",
+  "progress",
 ]);
 
 /** 管理端指标只留短的 id、状态和计数。正文、截图和密钥在这里丢掉。 */

@@ -30,6 +30,9 @@ import { reconcileMachineApps, registerCatalogRoutes } from "./apps/catalog.js";
 import { registerSkillProposalRoutes } from "./apps/skill-proposals.js";
 import { registerApprovalRoutes } from "./approvals/routes.js";
 import { registerFeedRoutes } from "./feed/routes.js";
+import { registerGoalRoutes } from "./goals/routes.js";
+import { enqueueGoalInspection } from "./goals/engine.js";
+import { goalService } from "./goals/service.js";
 import { createUserFlights, type UserFlights } from "./screen/flight.js";
 import { createScreenInputDrain } from "./screen/input-drain.js";
 import { createTakeoverLeases, type TakeoverLeases } from "./screen/leases.js";
@@ -279,6 +282,7 @@ export function buildApp(ctx: ControlContext, options: AppOptions = {}) {
     liveRun: (taskId) => tasks.get(taskId),
     chat,
   });
+  registerGoalRoutes(app, { db, chat, now });
   const enqueueRoutine = (work: { userId: string; botId: string; prompt: string; runId: string }) => {
     try {
       return chat.enqueueRoutine({ userId: work.userId, botId: work.botId, prompt: work.prompt, routineRunId: work.runId });
@@ -495,6 +499,51 @@ export function startRoutineLoop(app: FastifyInstance, ctx: ControlContext, inte
     }).catch((error: unknown) => {
       console.error("定时任务调度失败", error);
     });
+  }, intervalMs);
+  timer.unref();
+  return () => clearInterval(timer);
+}
+
+export function startGoalInspectionLoop(app: FastifyInstance, ctx: ControlContext, intervalMs = 60_000): () => void {
+  const runtime = runtimes.get(app)!;
+  let running = false;
+  const timer = setInterval(() => {
+    if (running) return;
+    const chat = chats.get(app);
+    if (!chat) return;
+    const now = new Date();
+    const work = goalService(ctx.db).findDueWork(now);
+    if (work.length === 0) return;
+    running = true;
+    void (async () => {
+      for (const item of work) {
+        const status = await routineUserStatus(ctx, runtime, item.userId);
+        if (status !== "active") continue;
+        try {
+          enqueueGoalInspection(
+            { db: ctx.db, chat },
+            {
+              userId: item.userId,
+              botId: item.botId,
+              triggerSource: item.triggerSource,
+              triggerKind: item.triggerKind,
+              goals: item.goals,
+              reasons: item.reasons,
+              now: new Date(),
+            },
+          );
+        } catch (error) {
+          if (error instanceof ChatError && error.statusCode === 409) continue;
+          console.error("主动巡检入队失败", error);
+        }
+      }
+    })()
+      .catch((error: unknown) => {
+        console.error("主动巡检调度失败", error);
+      })
+      .finally(() => {
+        running = false;
+      });
   }, intervalMs);
   timer.unref();
   return () => clearInterval(timer);

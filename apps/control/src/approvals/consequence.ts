@@ -92,6 +92,11 @@ export function classifyConsequence(input: {
   };
 }
 
+/** 高后果或不可逆的操作永远需要用户本人逐次审批，任何自动授权都不能跳过。 */
+export function needsManualApproval(consequence: Consequence): boolean {
+  return consequence === "external_send" || consequence === "destructive" || consequence === "financial_or_privileged";
+}
+
 export function deriveGrantScope(input: {
   tool: string;
   args: unknown;

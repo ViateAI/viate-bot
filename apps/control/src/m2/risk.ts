@@ -26,6 +26,21 @@ export const READ_ONLY_TOOLS: Record<string, true> = {
   memory_search: true,
   search_apps: true,
   mcp_inspect: true,
+  list_goals: true,
+};
+
+/**
+ * 主动巡检任务唯一允许的工具集合。巡检准备必须只读；输出工具只写控制面的提案/巡检状态。
+ * send_file、send_to_bot 等虽然标成只读，但有对外副作用，不在这里。
+ */
+export const GOAL_INSPECT_TOOLS: Record<string, true> = {
+  fs_read: true,
+  fs_list: true,
+  fs_search: true,
+  memory_search: true,
+  list_goals: true,
+  submit_goal_proposal: true,
+  finish_goal_inspection: true,
 };
 
 /**
@@ -37,6 +52,9 @@ export const CONTROL_PLANE_TOOLS: Record<string, true> = {
   memory_delete: true,
   propose_routine: true,
   propose_skill: true,
+  propose_goal: true,
+  submit_goal_proposal: true,
+  finish_goal_inspection: true,
   request_secret: true,
   save_secret_from_machine: true,
   link_app_credential: true,

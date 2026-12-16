@@ -22,6 +22,22 @@ interface Overview {
     skipped: number;
     onTimeRate: number | null;
   };
+  goalsGovernance?: {
+    today: GoalGovernanceAggregate;
+    last7d: GoalGovernanceAggregate;
+  };
+}
+
+interface GoalGovernanceAggregate {
+  inspections: number;
+  proposals: number;
+  adopted: number;
+  rejected: number;
+  adoptionRate: number | null;
+  inspectionTokens: number;
+  executionTokens: number;
+  totalTokens: number;
+  costUsd: number | null;
 }
 
 interface AuditRow {
@@ -137,6 +153,11 @@ function activityText(member: ClusterMember): string {
 function costText(costUsd: number | null | undefined): string {
   if (costUsd === null || costUsd === undefined) return "—";
   return costUsd.toFixed(4).replace(/\.?0+$/, "");
+}
+
+function governanceRate(rate: number | null | undefined): string {
+  if (rate === null || rate === undefined) return "—";
+  return `${(rate * 100).toFixed(1)}%`;
 }
 
 function ClusterCell({ id, label, className, children }: { id: string; label: string; className?: string; children: ReactNode }) {
@@ -266,6 +287,7 @@ export function AdminMetrics() {
   const rate = data && data.tasksToday > 0 ? Math.round((data.tasksSucceededToday / data.tasksToday) * 100) : 0;
   const punctual = data?.routinePunctuality7d;
   const punctualRate = punctual?.onTimeRate == null ? "—" : `${(punctual.onTimeRate * 100).toFixed(1)}%`;
+  const governance = data?.goalsGovernance;
   return (
     <section className="work-page grid min-w-0 gap-6">
       <div className="work-head">
@@ -295,6 +317,22 @@ export function AdminMetrics() {
                 <Stat label="跳过" value={String(punctual.skipped)} />
               </dl>
               <p className="mt-2 text-xs text-muted">计划时刻后 2 分钟内开始算按时。跳过不计入按时率。控制面停机错过的次数记在「错过」。</p>
+            </div>
+          ) : null}
+          {governance ? (
+            <div data-testid="goals-governance">
+              <h2 className="mb-2 text-sm text-muted">主动推动目标治理（近 7 天 / 今日）</h2>
+              <dl className="grid grid-cols-2 gap-3 text-sm md:grid-cols-4">
+                <Stat label="巡检次数" value={`${governance.last7d.inspections} / ${governance.today.inspections}`} />
+                <Stat label="提案数" value={`${governance.last7d.proposals} / ${governance.today.proposals}`} />
+                <Stat label="采纳率" value={governanceRate(governance.last7d.adoptionRate)} />
+                <Stat label="拒绝数" value={`${governance.last7d.rejected} / ${governance.today.rejected}`} />
+                <Stat label="巡检 token" value={`${governance.last7d.inspectionTokens} / ${governance.today.inspectionTokens}`} />
+                <Stat label="执行 token" value={`${governance.last7d.executionTokens} / ${governance.today.executionTokens}`} />
+                <Stat label="总 token" value={`${governance.last7d.totalTokens} / ${governance.today.totalTokens}`} />
+                <Stat label="外源费用" value={costText(governance.last7d.costUsd)} />
+              </dl>
+              <p className="mt-2 text-xs text-muted">只展示聚合计数、token 预算口径用量与可用外源费用，不包含任何目标正文、提案内容或禁提话题。</p>
             </div>
           ) : null}
           <div className="grid gap-4 md:grid-cols-2">

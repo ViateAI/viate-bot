@@ -121,6 +121,11 @@ describe("schema migration", () => {
       "bots",
       "conversations",
       "events",
+      "goal_inspections",
+      "goal_policies",
+      "goal_proposals",
+      "goal_settings",
+      "goals",
       "identities",
       "machine_meter",
       "machine_samples",
@@ -173,6 +178,10 @@ describe("schema migration", () => {
     expect(columnNames(db, "skill_proposals")).toEqual(expect.arrayContaining(["content_markdown", "state", "task_id", "suggested_bot_ids_json"]));
     expect(columnNames(db, "system_notices")).toEqual(expect.arrayContaining(["user_id", "dedupe_key", "payload_json", "delivered_message_id"]));
     expect(columnNames(db, "app_installs")).toEqual(expect.arrayContaining(["installed_by_bot_id", "installed_by_bot_name"]));
+    expect(columnNames(db, "goals")).toEqual(expect.arrayContaining(["proactive_enabled", "last_progress_summary", "source_task_id"]));
+    expect(columnNames(db, "goal_proposals")).toEqual(expect.arrayContaining(["topic_fingerprint", "execute_task_id", "status"]));
+    expect(columnNames(db, "goal_policies")).toEqual(expect.arrayContaining(["mode", "match_json", "revoked_at"]));
+    expect(columnNames(db, "goal_settings")).toEqual(expect.arrayContaining(["proactive_goals_enabled", "inspect_token_budget", "dnd_start"]));
     expect(columnNames(db, "bot_messages")).toEqual([
       "id",
       "user_id",

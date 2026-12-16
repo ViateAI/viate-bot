@@ -13,7 +13,7 @@ import { readFeedMode, type FeedMode } from "./preferences.js";
 
 export type FeedKind = "all" | "running" | "pending" | "succeeded" | "failed" | "anomaly" | "digest";
 export type FeedScope = "all" | "followed";
-export type CardKind = "running" | "pending" | "needs_user" | "succeeded" | "failed" | "anomaly" | "digest";
+export type CardKind = "running" | "pending" | "needs_user" | "succeeded" | "failed" | "anomaly" | "digest" | "proposal";
 export type FeedAction = "decide" | "retry" | "follow_up" | "open" | "accept_remote_risk" | "run_routine";
 
 export interface FeedApproval {
@@ -75,6 +75,35 @@ export interface FeedCard {
     elapsedMs: number;
     items: DigestItem[];
   };
+  proposal?: FeedProposal;
+}
+
+export interface FeedProposalExecution {
+  taskId: string;
+  state: string;
+  error: string | null;
+  elapsedMs: number | null;
+  totalTokens: number | null;
+  tokenBudget: number | null;
+  costUsd: string | null;
+  resultSummary: string;
+}
+
+export interface FeedProposal {
+  id: string;
+  goalId: string;
+  goalTitle: string;
+  triggerKind: string;
+  headline: string;
+  whyNow: string;
+  prepSummary: string;
+  actionPrompt: string;
+  status: string;
+  userDirection: string | null;
+  executeTaskId: string | null;
+  decidedAt: string | null;
+  createdAt: string;
+  execution?: FeedProposalExecution;
 }
 
 export interface FeedBot {
@@ -158,6 +187,25 @@ interface RunRow {
   conversationId: string | null;
 }
 
+interface ProposalRow {
+  id: string;
+  botId: string;
+  botName: string;
+  settingsJson: string;
+  goalId: string;
+  goalTitle: string;
+  triggerKind: string;
+  headline: string;
+  whyNow: string;
+  prepSummary: string;
+  actionPrompt: string;
+  status: string;
+  userDirection: string | null;
+  executeTaskId: string | null;
+  decidedAt: string | null;
+  createdAt: string;
+}
+
 interface Usage {
   totalTokens: number | null;
   tokenBudget: number | null;
@@ -185,9 +233,12 @@ export async function listFeed(
   const tasks = loadTasks(deps.db, query.userId);
   const since = new Date(deps.now().getTime() - 14 * 24 * 60 * 60 * 1000).toISOString();
   const runs = loadRuns(deps.db, query.userId, since);
+  const proposals = loadProposals(deps.db, query.userId);
   const pending = await deps.listPending(query.userId);
   const zone = userZone(deps.db, query.userId);
   const folded = new Set(runs.map((run) => run.taskId).filter((id): id is string => Boolean(id)));
+  const tasksById = new Map(tasks.map((task) => [task.id, task]));
+  const proposalsByExecuteTask = new Set(proposals.map((row) => row.executeTaskId).filter((id): id is string => Boolean(id)));
   const modes = new Map(bots.map((bot) => [bot.id, bot.mode]));
   const names = new Map(bots.map((bot) => [bot.id, bot.name]));
   const active: FeedCard[] = [];
@@ -204,7 +255,24 @@ export async function listFeed(
     seenAttention.add(item.taskId);
   }
 
+  for (const row of proposals) {
+    const mode = modes.get(row.botId) ?? "normal";
+    if (!selected(row.botId, query.botId)) continue;
+    const task = row.executeTaskId ? tasksById.get(row.executeTaskId) : undefined;
+    const card = proposalCard(deps, row, task, deps.now().getTime());
+    if (row.status === "pending") {
+      if (!passes(mode, query.scope, true, false)) continue;
+      attention.push(card);
+      continue;
+    }
+    const success = !card.proposal?.execution || card.proposal.execution.state === "succeeded";
+    if (!passes(mode, query.scope, false, success)) continue;
+    stream.push(card);
+  }
+
   for (const task of tasks) {
+    if (task.trigger === "goal_inspect") continue;
+    if (task.trigger === "goal_execute" && proposalsByExecuteTask.has(task.id)) continue;
     const mode = modes.get(task.botId) ?? "normal";
     if (!selected(task.botId, query.botId)) continue;
     if (seenAttention.has(task.id)) continue;
@@ -437,6 +505,66 @@ function runCard(run: RunRow, botName: string): FeedCard {
   };
 }
 
+function proposalCard(
+  deps: { db: AppDatabase; liveRun?: (taskId: string) => ActiveRun | undefined },
+  row: ProposalRow,
+  task: TaskRow | undefined,
+  nowMs: number,
+): FeedCard {
+  const usage = usageOf(task?.usageJson ?? null);
+  const elapsed = task ? reportedElapsedMs(task.usageJson, deps.liveRun?.(task.id), nowMs) : null;
+  const warning = task ? overBudget(usage) || budgetError(task.error) : false;
+  const execution = task
+    ? {
+        taskId: task.id,
+        state: task.state,
+        error: task.error,
+        elapsedMs: elapsed,
+        totalTokens: usage.totalTokens,
+        tokenBudget: usage.tokenBudget,
+        costUsd: usage.costUsd,
+        resultSummary: task.conversationId ? resultSummary(deps.db, task) : "",
+      }
+    : undefined;
+  const pending = row.status === "pending";
+  const executionFailed = task ? task.state === "failed" || task.state === "interrupted" : false;
+  const kind: CardKind = pending ? "pending" : executionFailed ? "failed" : warning ? "anomaly" : "proposal";
+  const actions: FeedAction[] = task?.conversationId ? ["open"] : [];
+  return {
+    id: `proposal:${row.id}`,
+    kind,
+    at: pending ? row.createdAt : task?.endedAt ?? task?.startedAt ?? row.decidedAt ?? row.createdAt,
+    botId: row.botId,
+    botName: row.botName,
+    title: pending ? `下一步提案 · ${row.goalTitle}` : `目标提案 · ${row.goalTitle}`,
+    summary: row.headline,
+    elapsedMs: elapsed,
+    totalTokens: usage.totalTokens,
+    tokenBudget: usage.tokenBudget,
+    costUsd: usage.costUsd,
+    actions,
+    ...(warning ? { warning: true } : {}),
+    ...(task?.conversationId ? { conversationId: task.conversationId } : {}),
+    ...(task ? { taskId: task.id, state: task.state, error: task.error } : {}),
+    proposal: {
+      id: row.id,
+      goalId: row.goalId,
+      goalTitle: row.goalTitle,
+      triggerKind: row.triggerKind,
+      headline: row.headline,
+      whyNow: row.whyNow,
+      prepSummary: row.prepSummary,
+      actionPrompt: row.actionPrompt,
+      status: row.status,
+      userDirection: row.userDirection,
+      executeTaskId: row.executeTaskId,
+      decidedAt: row.decidedAt,
+      createdAt: row.createdAt,
+      ...(execution ? { execution } : {}),
+    },
+  };
+}
+
 function digestCards(runs: RunRow[], modes: Map<string, FeedMode>, query: FeedQuery, zone: string): FeedCard[] {
   const groups = new Map<string, { day: string; half: "morning" | "evening"; items: DigestItem[] }>();
   for (const run of runs) {
@@ -604,6 +732,23 @@ function loadRuns(db: AppDatabase, userId: string, since: string): RunRow[] {
          and rr.state in ('succeeded','failed','missed','skipped')`,
     )
     .all(userId, since) as RunRow[];
+}
+
+function loadProposals(db: AppDatabase, userId: string): ProposalRow[] {
+  return db.$client
+    .prepare(
+      `select p.id as id, p.bot_id as botId, b.name as botName, b.settings_json as settingsJson,
+              p.goal_id as goalId, g.title as goalTitle, p.trigger_kind as triggerKind,
+              p.headline as headline, p.why_now as whyNow, p.prep_summary as prepSummary,
+              p.action_prompt as actionPrompt, p.status as status, p.user_direction as userDirection,
+              p.execute_task_id as executeTaskId, p.decided_at as decidedAt, p.created_at as createdAt
+       from goal_proposals p
+       join goals g on g.id = p.goal_id
+       join bots b on b.id = p.bot_id
+       where p.user_id=? and b.deleted_at is null
+       order by p.created_at desc, p.id desc limit 100`,
+    )
+    .all(userId) as ProposalRow[];
 }
 
 function userZone(db: AppDatabase, userId: string): string {

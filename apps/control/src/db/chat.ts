@@ -128,6 +128,9 @@ export function chatRepository(db: AppDatabase) {
         db.$client.prepare(`update webhook_deliveries set task_id = null where task_id in (${taskIds})`).run(id);
         db.$client.prepare(`update bot_messages set task_id = null where task_id in (${taskIds})`).run(id);
         db.$client.prepare(`update bot_messages set origin_task_id = null where origin_task_id in (${taskIds})`).run(id);
+        db.$client.prepare(`update goal_proposals set execute_task_id = null where execute_task_id in (${taskIds})`).run(id);
+        db.$client.prepare(`update goal_inspections set task_id = null where task_id in (${taskIds})`).run(id);
+        db.$client.prepare(`update goals set source_task_id = null where source_task_id in (${taskIds})`).run(id);
         db.$client.prepare(`delete from notifications where task_id in (${taskIds})`).run(id);
         db.$client.prepare(`delete from takeover_leases where task_id in (${taskIds})`).run(id);
         db.$client.prepare(`delete from task_approval_grants where task_id in (${taskIds})`).run(id);
@@ -302,7 +305,14 @@ export function chatRepository(db: AppDatabase) {
     },
     insertTask(
       scope: UserScope,
-      draft: { id: string; botId: string; conversationId: string; trigger?: "user" | "routine" | "bot_message" | "webhook"; routineRunId?: string; botMessageId?: string },
+      draft: {
+        id: string;
+        botId: string;
+        conversationId: string;
+        trigger?: "user" | "routine" | "bot_message" | "webhook" | "goal_inspect" | "goal_execute";
+        routineRunId?: string;
+        botMessageId?: string;
+      },
     ): TaskRecord | undefined {
       if (!ownsBot(db, scope, draft.botId)) return undefined;
       db.insert(tasks)

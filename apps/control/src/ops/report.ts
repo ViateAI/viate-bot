@@ -62,6 +62,23 @@ export interface Overview {
   activeTrend: Array<{ day: string; count: number }>;
   alerts: Array<{ kind: "machine" | "routine"; target: string }>;
   routinePunctuality7d: RoutinePunctuality;
+  goalsGovernance: {
+    today: GoalGovernanceAggregate;
+    last7d: GoalGovernanceAggregate;
+  };
+}
+
+/** 主动推动目标的运维聚合口径。只含计数、token 与可选外源费用，绝不包含任何目标或提案正文。 */
+export interface GoalGovernanceAggregate {
+  inspections: number;
+  proposals: number;
+  adopted: number;
+  rejected: number;
+  adoptionRate: number | null;
+  inspectionTokens: number;
+  executionTokens: number;
+  totalTokens: number;
+  costUsd: number | null;
 }
 
 export function adminOverview(db: AppDatabase, now: Date, scope: AdminScope = schedulerScope): Overview {
@@ -107,7 +124,81 @@ export function adminOverview(db: AppDatabase, now: Date, scope: AdminScope = sc
       ...routineAlerts(db, dayAgo),
     ],
     routinePunctuality7d: routineRunRepository(db).punctuality(scope, now),
+    goalsGovernance: {
+      today: goalGovernanceAggregate(db, dayStart),
+      last7d: goalGovernanceAggregate(db, new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString()),
+    },
   };
+}
+
+function goalGovernanceAggregate(db: AppDatabase, since: string): GoalGovernanceAggregate {
+  const inspections = db.$client
+    .prepare(
+      `select i.state as state, t.usage_json as usageJson
+       from goal_inspections i left join tasks t on t.id = i.task_id
+       where i.started_at >= ?`,
+    )
+    .all(since) as Array<{ state: string; usageJson: string | null }>;
+  const proposals = db.$client
+    .prepare(
+      `select p.status as status, t.usage_json as usageJson
+       from goal_proposals p left join tasks t on t.id = p.execute_task_id
+       where p.created_at >= ?`,
+    )
+    .all(since) as Array<{ status: string; usageJson: string | null }>;
+  let inspectionTokens = 0;
+  let executionTokens = 0;
+  let costSum = 0;
+  let costCount = 0;
+  for (const row of inspections) {
+    const usage = parseUsage(row.usageJson);
+    inspectionTokens += usage.tokens;
+    if (usage.cost !== undefined) {
+      costSum += usage.cost;
+      costCount += 1;
+    }
+  }
+  let adopted = 0;
+  let rejected = 0;
+  for (const row of proposals) {
+    const usage = parseUsage(row.usageJson);
+    executionTokens += usage.tokens;
+    if (usage.cost !== undefined) {
+      costSum += usage.cost;
+      costCount += 1;
+    }
+    if (row.status === "approved" || row.status === "redirected" || row.status === "auto_executed") adopted += 1;
+    if (row.status === "rejected") rejected += 1;
+  }
+  const decided = adopted + rejected;
+  return {
+    inspections: inspections.length,
+    proposals: proposals.length,
+    adopted,
+    rejected,
+    adoptionRate: decided === 0 ? null : adopted / decided,
+    inspectionTokens,
+    executionTokens,
+    totalTokens: inspectionTokens + executionTokens,
+    costUsd: costCount === 0 ? null : costSum,
+  };
+}
+
+function parseUsage(json: string | null): { tokens: number; cost?: number } {
+  if (!json) return { tokens: 0 };
+  try {
+    const parsed = JSON.parse(json) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { tokens: 0 };
+    const record = parsed as Record<string, unknown>;
+    const tokens = typeof record.totalTokens === "number" && Number.isFinite(record.totalTokens) ? record.totalTokens : 0;
+    const rawCost = record.costUsd;
+    const cost = typeof rawCost === "number" && Number.isFinite(rawCost)
+      ? rawCost
+      : typeof rawCost === "string" && rawCost.trim() !== "" && Number.isFinite(Number(rawCost)) ? Number(rawCost) : undefined;
+    return cost === undefined ? { tokens } : { tokens, cost };
+  } catch {
+    return { tokens: 0 };
+  }
 }
 
 export type ClusterWindow = "24h" | "7d";

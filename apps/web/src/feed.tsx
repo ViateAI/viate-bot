@@ -2,11 +2,12 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useState } from "react";
 import { api, ApiError } from "./api.js";
+import { ProposalCardView, type ProposalView } from "./proposal-card.js";
 
 export type FeedKind = "all" | "running" | "pending" | "succeeded" | "failed" | "anomaly" | "digest";
 export type FeedScope = "all" | "followed";
 export type FeedMode = "normal" | "followed" | "muted";
-export type CardKind = "running" | "pending" | "needs_user" | "succeeded" | "failed" | "anomaly" | "digest";
+export type CardKind = "running" | "pending" | "needs_user" | "succeeded" | "failed" | "anomaly" | "digest" | "proposal";
 
 export interface FeedFilter {
   botId: string;
@@ -67,6 +68,7 @@ export interface FeedCard {
     elapsedMs: number;
     items: DigestItem[];
   };
+  proposal?: ProposalView;
 }
 
 interface FeedBot {
@@ -99,6 +101,7 @@ const KIND_LABEL: Record<CardKind, string> = {
   failed: "失败",
   anomaly: "异常",
   digest: "汇总",
+  proposal: "目标提案",
 };
 
 const FILTERS: Array<[FeedKind, string]> = [
@@ -283,6 +286,17 @@ function FeedCardView({ card, bots }: { card: FeedCard; bots: FeedBot[] }) {
     enabled: evidence && Boolean(card.taskId),
     queryFn: () => api<FeedDetail>(`/api/feed/tasks/${card.taskId}/detail`),
   });
+  if (card.proposal) {
+    return (
+      <ProposalCardView
+        proposal={card.proposal}
+        botName={card.botName}
+        botId={card.botId}
+        conversationId={card.conversationId ?? null}
+        showOpen={card.actions.includes("open")}
+      />
+    );
+  }
   const tone = card.kind === "failed" || card.kind === "anomaly" ? "text-danger" : card.kind === "succeeded" ? "text-ok" : "text-amber-fg";
   const status = card.needsUser === "takeover" ? "等待接管" : card.needsUser === "input" ? "等待输入" : KIND_LABEL[card.kind];
   async function act(path: string, init: RequestInit) {

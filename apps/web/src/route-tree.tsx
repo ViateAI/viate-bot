@@ -10,6 +10,7 @@ import { AdminAudit, AdminMetrics } from "./admin-metrics.js";
 import { Approvals } from "./approval.js";
 import { AdminFeedPage } from "./admin-feed.js";
 import { FeedPage, feedNavVisible } from "./feed.js";
+import { GoalsPage } from "./goals.js";
 import { api, rememberCsrf, type Me } from "./api.js";
 import { BotSidebar } from "./bots.js";
 import { ChatPage } from "./chat.js";
@@ -77,6 +78,12 @@ const feedRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/feed",
   component: FeedPage,
+});
+
+const goalsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/goals",
+  component: GoalsPage,
 });
 
 const appsRoute = createRoute({
@@ -156,6 +163,7 @@ export const routeTree = rootRoute.addChildren([
   chatRoute,
   approvalsRoute,
   feedRoute,
+  goalsRoute,
   appsRoute,
   secretsRoute,
   adminRoute.addChildren([
@@ -376,6 +384,9 @@ function Rail({
           <FeedIcon />
         </RailLink>
       ) : null}
+      <RailLink label="目标" active={pathname === "/goals"} to="/goals" testId="goals-link">
+        <GoalIcon />
+      </RailLink>
       <RailLink label="应用" active={pathname === "/apps"} to="/apps">
         <GridIcon />
       </RailLink>
@@ -420,7 +431,7 @@ function RailLink({
   count = 0,
   overdue = false,
 }: {
-  to: "/" | "/approvals" | "/feed" | "/apps" | "/secrets" | "/admin";
+  to: "/" | "/approvals" | "/feed" | "/goals" | "/apps" | "/secrets" | "/admin";
   label: string;
   active: boolean;
   testId?: string;
@@ -494,6 +505,16 @@ function FeedIcon() {
   return (
     <svg viewBox="0 0 24 24" fill="none">
       <path d="M5 7h14M5 12h10M5 17h7" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function GoalIcon() {
+  return (
+    <svg viewBox="0 0 24 24" fill="none">
+      <circle cx="12" cy="12" r="7.5" stroke="currentColor" strokeWidth="1.6" />
+      <circle cx="12" cy="12" r="3.5" stroke="currentColor" strokeWidth="1.6" />
+      <circle cx="12" cy="12" r="1.2" fill="currentColor" />
     </svg>
   );
 }

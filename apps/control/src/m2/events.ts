@@ -23,6 +23,10 @@ export const M2_EVENTS = {
   appPublishReviewed: "app.publish_reviewed",
   secretFormUsed: "secret.form_used",
   machineState: "machine.state",
+  goalInspected: "goal.inspected",
+  goalProposed: "goal.proposed",
+  goalProposalDecided: "goal.proposal_decided",
+  goalExecuted: "goal.executed",
 } as const;
 
 export type M2EventType = (typeof M2_EVENTS)[keyof typeof M2_EVENTS];

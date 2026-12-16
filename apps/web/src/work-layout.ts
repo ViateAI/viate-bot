@@ -25,6 +25,7 @@ export function workPageFrame(pathname: string): string | undefined {
       return "work-page-wide";
     case "/approvals":
     case "/feed":
+    case "/goals":
     case "/secrets":
     case "/admin":
     case "/admin/machines":

@@ -767,3 +767,137 @@ export const uploads = sqliteTable(
   },
   (table) => [index("uploads_user_idx").on(table.userId), index("uploads_message_idx").on(table.messageId)],
 );
+
+/** 长期目标档案。draft 是 bot 提议的待确认状态，用户未确认前不参与巡检。 */
+export const goals = sqliteTable(
+  "goals",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id),
+    botId: text("bot_id")
+      .notNull()
+      .references(() => bots.id),
+    title: text("title").notNull(),
+    description: text("description").notNull().default(""),
+    status: text("status").notNull().default("active"),
+    proactiveEnabled: integer("proactive_enabled", { mode: "boolean" }).notNull().default(true),
+    dueAt: text("due_at"),
+    lastProgressSummary: text("last_progress_summary").notNull().default(""),
+    lastProgressAt: text("last_progress_at"),
+    nextCandidatesJson: text("next_candidates_json").notNull().default("[]"),
+    sourceTaskId: text("source_task_id"),
+    lastInspectedAt: text("last_inspected_at"),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => [
+    index("goals_user_status_idx").on(table.userId, table.status),
+    index("goals_bot_active_idx").on(table.botId, table.status, table.proactiveEnabled),
+  ],
+);
+
+/** 巡检产出的提案卡。拒绝后保留 topic_fingerprint 用于同类去重。 */
+export const goalProposals = sqliteTable(
+  "goal_proposals",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id),
+    botId: text("bot_id")
+      .notNull()
+      .references(() => bots.id),
+    goalId: text("goal_id")
+      .notNull()
+      .references(() => goals.id, { onDelete: "cascade" }),
+    inspectionId: text("inspection_id"),
+    triggerKind: text("trigger_kind").notNull(),
+    headline: text("headline").notNull(),
+    whyNow: text("why_now").notNull(),
+    prepSummary: text("prep_summary").notNull(),
+    actionPrompt: text("action_prompt").notNull(),
+    topicFingerprint: text("topic_fingerprint").notNull(),
+    status: text("status").notNull().default("pending"),
+    userDirection: text("user_direction"),
+    executeTaskId: text("execute_task_id"),
+    decidedAt: text("decided_at"),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [
+    index("goal_proposals_user_created_idx").on(table.userId, table.createdAt),
+    index("goal_proposals_goal_status_idx").on(table.goalId, table.status),
+    index("goal_proposals_inspection_idx").on(table.inspectionId),
+  ],
+);
+
+/** 一次巡检尝试。skip_reason 只存枚举，不存目标或提案正文。 */
+export const goalInspections = sqliteTable(
+  "goal_inspections",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id),
+    botId: text("bot_id")
+      .notNull()
+      .references(() => bots.id),
+    triggerSource: text("trigger_source").notNull(),
+    taskId: text("task_id"),
+    state: text("state").notNull().default("running"),
+    skipReason: text("skip_reason"),
+    proposalId: text("proposal_id"),
+    startedAt: text("started_at").notNull(),
+    endedAt: text("ended_at"),
+  },
+  (table) => [
+    index("goal_inspections_user_started_idx").on(table.userId, table.startedAt),
+    index("goal_inspections_bot_started_idx").on(table.botId, table.startedAt),
+    index("goal_inspections_task_idx").on(table.taskId),
+  ],
+);
+
+/** 主动授权边界。revoked_at 非空立即失效。 */
+export const goalPolicies = sqliteTable(
+  "goal_policies",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id),
+    botId: text("bot_id")
+      .notNull()
+      .references(() => bots.id),
+    goalId: text("goal_id").references(() => goals.id, { onDelete: "cascade" }),
+    mode: text("mode").notNull(),
+    scopeLabel: text("scope_label").notNull(),
+    matchJson: text("match_json").notNull().default("{}"),
+    revokedAt: text("revoked_at"),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [index("goal_policies_bot_idx").on(table.botId, table.revokedAt)],
+);
+
+/** 每个 bot 的主动推动配置。缺省开关关闭。 */
+export const goalSettings = sqliteTable("goal_settings", {
+  botId: text("bot_id")
+    .primaryKey()
+    .references(() => bots.id),
+  userId: text("user_id")
+    .notNull()
+    .references(() => users.id),
+  proactiveGoalsEnabled: integer("proactive_goals_enabled", { mode: "boolean" }).notNull().default(false),
+  dailyInspectionLimit: integer("daily_inspection_limit").notNull().default(12),
+  minIntervalMinutes: integer("min_interval_minutes").notNull().default(60),
+  quietMinutes: integer("quiet_minutes").notNull().default(120),
+  inspectTokenBudget: integer("inspect_token_budget").notNull().default(12000),
+  dailyProposalLimit: integer("daily_proposal_limit").notNull().default(3),
+  dndStart: text("dnd_start").notNull().default(""),
+  dndEnd: text("dnd_end").notNull().default(""),
+  timezone: text("timezone").notNull().default("UTC"),
+  stallHours: integer("stall_hours").notNull().default(72),
+  dueSoonHours: integer("due_soon_hours").notNull().default(72),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
