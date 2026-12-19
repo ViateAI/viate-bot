@@ -12,6 +12,7 @@ import { machineRepository, type MachineAdminRecord } from "../db/machines.js";
 import { memoryRepository } from "../db/memories.js";
 import { quotaRepository, type QuotaDraft, type QuotaPatch } from "../db/quotas.js";
 import { settingsRepository, type BotTemplate } from "../db/settings.js";
+import { ChannelError, checkChannelModelSelection, defaultChannelModel, modelChannelRepository, type ModelChannelRecord } from "../model-channels.js";
 import { userRepository, type UserRecord } from "../db/users.js";
 import { apps } from "../db/schema.js";
 import { eq } from "drizzle-orm";
@@ -159,11 +160,8 @@ async function provisionLocked(
       .templates()
       .find((item) => item.id === input.templateId);
     if (!template) throw new AdminRejected("找不到模板", 404);
-    const model = input.model?.trim() || template.defaultModel.trim() || deps.config.models[0];
-    if (!model) throw new AdminRejected("没有可用模型，请管理员在模板里设置默认模型或配置 VB_MODELS", 400);
-    if (deps.config.models.length > 0 && !deps.config.models.includes(model)) {
-      throw new AdminRejected(`模型不在白名单内: ${model}`, 400);
-    }
+    const selection = await resolveProvisionSelection(deps, user.id, input, template);
+    const model = selection.model;
     const spec = input.spec ?? template.spec ?? devSpec;
     assertSpec(spec);
     const taskTokenBudget = readTaskTokenBudget(pickLimit(input.taskTokenBudget, template.taskTokenBudget));
@@ -178,7 +176,7 @@ async function provisionLocked(
       ...(taskMaxSteps === undefined ? {} : { taskMaxSteps }),
       ...(taskMaxDurationSec === undefined ? {} : { taskMaxDurationSec }),
     };
-    const channelId = await resolveChannel(deps, user.id, input.channelId);
+    const channelId = selection.channelId;
     const machines = machineRepository(deps.db);
     const before = machines.find(userScopeFor);
     machineExisted = Boolean(before && before.state !== "deleted");
@@ -199,7 +197,8 @@ async function provisionLocked(
       name: template.name,
       model,
       instructions: template.instructions,
-      ...(channelId ? { policyRef: channelId } : {}),
+      ...(channelId ? { channelId } : {}),
+      ...(selection.policyRef ? { policyRef: selection.policyRef } : {}),
     });
     botId = bot.id;
     const memories = memoryRepository(deps.db);
@@ -211,7 +210,13 @@ async function provisionLocked(
       if (!quotas.insert(scope, user.id, quota)) throw new AdminRejected("已经开通", 409);
       activateBotNotices(deps.db, userScopeFor, bot.id);
       writeWelcome(deps.db, user.id, bot.id, template, model, deps.now ?? (() => new Date()));
-      audit.write(scope, auditAction, user.id, { botId: bot.id, templateId: template.id, ok: true });
+      audit.write(scope, auditAction, user.id, {
+        botId: bot.id,
+        templateId: template.id,
+        model,
+        ...(channelId ? { channelId } : {}),
+        ok: true,
+      });
     });
     const appsInstalled = await installTemplateApps(deps, scope, user.id, template, input.installApps);
     return {
@@ -219,6 +224,7 @@ async function provisionLocked(
       botId: bot.id,
       email: user.email,
       model,
+      ...(channelId ? { channelId } : {}),
       quota: {
         maxBots: quota.maxBots,
         maxConcurrentTasks: quota.maxConcurrentTasks,
@@ -254,7 +260,7 @@ async function provisionLocked(
     const message = rollbackErrors.length > 0 ? `${original}；回滚未完成：${rollbackErrors.join("、")}` : original;
     const target = userId || input.userId || input.subject || "unknown";
     audit.write(scope, auditAction, target, { ok: false, error: message.slice(0, 200) });
-    if (rollbackErrors.length === 0 && (error instanceof AdminRejected || error instanceof BotRejected)) throw error;
+    if (rollbackErrors.length === 0 && (error instanceof AdminRejected || error instanceof BotRejected || error instanceof ChannelError)) throw error;
     throw new AdminRejected(message, 503);
   }
 }
@@ -471,6 +477,50 @@ function resolveUser(deps: ProvisionDeps, input: ProvisionInput): UserRecord {
   return created;
 }
 
+async function resolveProvisionSelection(
+  deps: ProvisionDeps,
+  userId: string,
+  input: ProvisionInput,
+  template: BotTemplate,
+): Promise<{ model: string; channelId?: string; policyRef?: string }> {
+  const channels = modelChannelRepository(deps.db);
+  const requestedModel = input.model?.trim() ?? "";
+  const requestedChannelId = input.channelId?.trim() || undefined;
+  const templateChannelId = template.defaultChannelId?.trim() || undefined;
+  const templateModel = template.defaultModel.trim();
+  let local: ModelChannelRecord | undefined;
+  if (requestedChannelId) {
+    local = channels.findById(requestedChannelId);
+  } else {
+    if (templateChannelId) local = channels.findById(templateChannelId);
+    if (!local) local = channels.findDefaultEnabled();
+  }
+  if (local) {
+    if (!local.enabled) throw new AdminRejected(`渠道「${local.name}」已停用，请切换渠道或模型`, 400);
+    let model = requestedModel || templateModel;
+    if (!model) {
+      const first = defaultChannelModel(local);
+      if (!first) throw new AdminRejected(`渠道「${local.name}」没有可用模型，请先配置模型或允许自定义模型`, 400);
+      model = first.id;
+    }
+    try {
+      checkChannelModelSelection(local, model);
+    } catch (error) {
+      if (error instanceof ChannelError) throw new AdminRejected(error.message, error.statusCode);
+      throw error;
+    }
+    return { model, channelId: local.id };
+  }
+  if (requestedChannelId && !deps.credentials.listPolicies) throw new AdminRejected("找不到渠道", 404);
+  const policyRef = await resolveChannel(deps, userId, requestedChannelId);
+  const model = requestedModel || templateModel || deps.config.models[0];
+  if (!model) throw new AdminRejected("没有可用模型，请管理员在模板里设置默认模型或配置 VB_MODELS", 400);
+  if (deps.config.models.length > 0 && !deps.config.models.includes(model)) {
+    throw new AdminRejected(`模型不在白名单内: ${model}`, 400);
+  }
+  return { model, ...(policyRef ? { policyRef } : {}) };
+}
+
 async function resolveChannel(deps: ProvisionDeps, userId: string, requested: string | undefined): Promise<string | undefined> {
   const settings = settingsRepository(deps.db);
   const chosen = requested?.trim() || settings.defaultChannel() || undefined;
@@ -660,6 +710,7 @@ export interface TemplateInput {
   description?: string;
   instructions?: string;
   defaultModel?: string;
+  defaultChannelId?: string | null;
   initialMemories?: string[];
   welcome?: string;
   spec?: MachineSpec | null;
@@ -720,12 +771,17 @@ function normalizeTemplate(db: AppDatabase, id: string, input: TemplateInput, re
   const taskMaxSteps = optionalNonNegative(input.taskMaxSteps, "步数上限");
   const taskMaxDurationSec = optionalNonNegative(input.taskMaxDurationSec, "时长上限");
   const preinstalledAppIds = normalizePreinstalledApps(db, input.preinstalledAppIds);
+  const defaultChannelId = typeof input.defaultChannelId === "string" ? input.defaultChannelId.trim() : "";
+  if (defaultChannelId.length > 0 && !modelChannelRepository(db).findById(defaultChannelId)) {
+    throw new AdminRejected("找不到默认渠道", 400);
+  }
   return {
     id,
     name,
     description: input.description?.trim() ?? "",
     instructions: input.instructions ?? "",
     defaultModel: input.defaultModel?.trim() ?? "",
+    ...(defaultChannelId.length > 0 ? { defaultChannelId } : {}),
     initialMemories: memories,
     welcome: input.welcome?.trim() || `你好，我是${name}。`,
     ...(input.spec ? { spec: input.spec } : {}),
@@ -742,6 +798,8 @@ function normalizeTemplate(db: AppDatabase, id: string, input: TemplateInput, re
 function templateAudit(template: BotTemplate): Record<string, unknown> {
   return {
     name: template.name,
+    ...(template.defaultModel ? { defaultModel: template.defaultModel } : {}),
+    ...(template.defaultChannelId ? { defaultChannelId: template.defaultChannelId } : {}),
     ...(template.spec ? { spec: template.spec } : {}),
     ...(template.maxBots !== undefined ? { maxBots: template.maxBots } : {}),
     ...(template.maxConcurrentTasks !== undefined ? { maxConcurrentTasks: template.maxConcurrentTasks } : {}),

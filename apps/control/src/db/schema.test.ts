@@ -132,6 +132,7 @@ describe("schema migration", () => {
       "machines",
       "memories",
       "messages",
+      "model_channels",
       "model_credentials",
       "notifications",
       "quotas",
@@ -159,6 +160,7 @@ describe("schema migration", () => {
       expect.arrayContaining(["idp_refresh_token_enc", "token_hash", "last_validated_at"]),
     );
     expect(columnNames(db, "bots")).toContain("model_credential_id");
+    expect(columnNames(db, "bots")).toContain("model_channel_id");
     expect(columnNames(db, "bots")).toContain("bio");
     expect(columnNames(db, "users")).toContain("show_process");
     expect(columnNames(db, "quotas")).toContain("task_token_budget");

@@ -22,6 +22,18 @@ import {
   type ProvisionDeps,
 } from "../admin/service.js";
 import { auditRepository } from "../db/audit.js";
+import { decrypt } from "../crypto.js";
+import {
+  channelAdminView,
+  ChannelError,
+  createModelChannel,
+  deleteModelChannel,
+  fetchUpstreamModelIds,
+  modelChannelRepository,
+  setDefaultModelChannel,
+  updateModelChannel,
+  type ChannelInput,
+} from "../model-channels.js";
 import { ConfinePathError, settingsRepository } from "../db/settings.js";
 import { crossUserBotMessagingEnabled, setCrossUserBotMessaging } from "../agent/bot-peer-policy.js";
 import { setTaskApprovalGloballyEnabled, taskApprovalGloballyEnabled } from "../approvals/task-grants.js";
@@ -212,6 +224,75 @@ export function registerAdminRoutes(app: FastifyInstance, deps: ProvisionDeps & 
     try {
       deleteTemplate(deps.db, scope, request.params.id);
       return { ok: true };
+    } catch (error) {
+      return sendError(reply, error);
+    }
+  });
+
+  app.get("/api/admin/model-channels", async (request, reply) => {
+    const scope = actor(request);
+    if (!scope) return reply.code(404).send({ error: "找不到" });
+    return { channels: modelChannelRepository(deps.db).list().map(channelAdminView) };
+  });
+
+  app.post("/api/admin/model-channels", async (request, reply) => {
+    const scope = actor(request);
+    if (!scope) return reply.code(404).send({ error: "找不到" });
+    try {
+      const channel = createModelChannel(deps.db, scope, deps.key, deps.config, record(request.body) as ChannelInput);
+      return reply.code(201).send({ channel: channelAdminView(channel) });
+    } catch (error) {
+      return sendError(reply, error);
+    }
+  });
+
+  app.post("/api/admin/model-channels/fetch-models", async (request, reply) => {
+    const scope = actor(request);
+    if (!scope) return reply.code(404).send({ error: "找不到" });
+    const body = record(request.body);
+    try {
+      const channelId = typeof body.channelId === "string" ? body.channelId.trim() : "";
+      const existing = channelId ? modelChannelRepository(deps.db).findById(channelId) : undefined;
+      if (channelId && !existing) throw new ChannelError("找不到渠道", 404);
+      const baseUrl = typeof body.baseUrl === "string" && body.baseUrl.trim().length > 0
+        ? body.baseUrl
+        : existing?.baseUrl ?? "";
+      const explicitKey = typeof body.apiKey === "string" && body.apiKey.length > 0 ? body.apiKey : "";
+      const apiKey = explicitKey || (existing && existing.apiKeyEnc.length > 0 ? decrypt(deps.key, existing.apiKeyEnc) : "");
+      const models = await fetchUpstreamModelIds({ baseUrl, apiKey });
+      return { models };
+    } catch (error) {
+      return sendError(reply, error);
+    }
+  });
+
+  app.patch<{ Params: { id: string } }>("/api/admin/model-channels/:id", async (request, reply) => {
+    const scope = actor(request);
+    if (!scope) return reply.code(404).send({ error: "找不到" });
+    try {
+      const channel = updateModelChannel(deps.db, scope, deps.key, deps.config, request.params.id, record(request.body) as ChannelInput);
+      return { channel: channelAdminView(channel) };
+    } catch (error) {
+      return sendError(reply, error);
+    }
+  });
+
+  app.delete<{ Params: { id: string } }>("/api/admin/model-channels/:id", async (request, reply) => {
+    const scope = actor(request);
+    if (!scope) return reply.code(404).send({ error: "找不到" });
+    try {
+      deleteModelChannel(deps.db, scope, request.params.id);
+      return { ok: true };
+    } catch (error) {
+      return sendError(reply, error);
+    }
+  });
+
+  app.post<{ Params: { id: string } }>("/api/admin/model-channels/:id/default", async (request, reply) => {
+    const scope = actor(request);
+    if (!scope) return reply.code(404).send({ error: "找不到" });
+    try {
+      return { channel: channelAdminView(setDefaultModelChannel(deps.db, scope, request.params.id)) };
     } catch (error) {
       return sendError(reply, error);
     }
@@ -504,6 +585,8 @@ function templateBody(body: unknown) {
     ...(typeof recordBody.description === "string" ? { description: recordBody.description } : {}),
     ...(typeof recordBody.instructions === "string" ? { instructions: recordBody.instructions } : {}),
     ...(typeof recordBody.defaultModel === "string" ? { defaultModel: recordBody.defaultModel } : {}),
+    ...(recordBody.defaultChannelId === null ? { defaultChannelId: null } : {}),
+    ...(typeof recordBody.defaultChannelId === "string" ? { defaultChannelId: recordBody.defaultChannelId } : {}),
     ...(typeof recordBody.welcome === "string" ? { welcome: recordBody.welcome } : {}),
     ...(Array.isArray(recordBody.initialMemories) ? { initialMemories: recordBody.initialMemories.filter((item) => typeof item === "string") } : {}),
     ...(spec === undefined ? {} : { spec }),
@@ -570,7 +653,7 @@ function isStringList(value: unknown): value is string[] {
 }
 
 function sendError(reply: { code: (status: number) => { send: (body: unknown) => unknown } }, error: unknown) {
-  if (error instanceof AdminRejected || error instanceof BotRejected) {
+  if (error instanceof AdminRejected || error instanceof BotRejected || error instanceof ChannelError) {
     return reply.code(error.statusCode).send({ error: error.message });
   }
   console.error("管理请求失败", error instanceof Error ? error.message : "unknown");

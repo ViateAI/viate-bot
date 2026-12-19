@@ -315,7 +315,7 @@ describe("chat http and websocket", () => {
     const second = await app.inject({ method: "POST", url: "/api/bots", headers, payload: { name: "Bob", model: "gpt-test" } });
     expect(second.statusCode).toBe(403);
     const models = await app.inject({ method: "GET", url: "/api/models", headers: { cookie: cookie(alice.token) } });
-    expect(models.json()).toEqual({ models: ["gpt-test"], unrestricted: false });
+    expect(models.json()).toEqual({ models: ["gpt-test"], unrestricted: false, channels: [] });
   });
 
   it("adds an approval headline and risk category without promoting env values", async () => {

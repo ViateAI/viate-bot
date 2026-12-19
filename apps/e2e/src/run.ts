@@ -51,6 +51,12 @@ export async function runSuite(): Promise<void> {
     const userCsrf = await csrf(userApi, baseURL);
     const me = await json<{ id: string; email: string; isAdmin: boolean }>(userApi, `${baseURL}/api/me`);
     if (me.isAdmin) throw new Error("普通用户账号不能是管理员");
+    const adminPage = await admin.newPage();
+    const channelUrlA = local ? process.env.VB_E2E_CHANNEL_A_URL : undefined;
+    const channelUrlB = local ? process.env.VB_E2E_CHANNEL_B_URL : undefined;
+    if (local && channelUrlA && channelUrlB) {
+      await createChannelsViaUi(adminPage, baseURL, channelUrlA, channelUrlB);
+    }
     type UserQuota = { id: string; maxBots: number; maxConcurrentTasks: number; maxRoutines: number; taskTokenBudget: number | null; showProcess: boolean; provisioned: boolean };
     const listed = await json<{ users: UserQuota[] }>(adminApi, `${baseURL}/api/admin/users`);
     const prior = listed.users.find((row) => row.id === me.id);
@@ -187,7 +193,6 @@ export async function runSuite(): Promise<void> {
     if (JSON.stringify(hiddenSteps).includes("echo round")) throw new Error("详细过程关闭时步骤里仍有命令参数");
     if (shots) await page.screenshot({ path: `${shots}/chat-detail-off.png` });
 
-    const adminPage = await admin.newPage();
     await adminPage.goto(`${baseURL}/admin/settings`);
     await adminPage.getByTestId("model-settings").waitFor();
     if (local) {
@@ -339,6 +344,7 @@ export async function runSuite(): Promise<void> {
     if (shots) await page.screenshot({ path: `${shots}/budget-failed.png` });
     if (local) await publishOwnApp(page, adminPage, userApi, adminApi, baseURL, botId, userCsrf, adminCsrf);
     if (local) await skillProposalFlow(page, adminPage, userApi, adminApi, baseURL, botId, userCsrf, adminCsrf, model);
+    if (local) await channelFlow(page, adminPage, userApi, adminApi, baseURL, botId, userCsrf, adminCsrf, shots, cleanups);
   } catch (error) {
     failure = error;
   } finally {
@@ -840,6 +846,298 @@ async function skillProposalFlow(
     data: {},
   });
   await json(userApi, `${baseURL}/api/bots/${otherId}`, { method: "DELETE", headers: { "x-vb-csrf": userCsrf } });
+}
+
+interface AdminChannelInfo {
+  id: string;
+  name: string;
+  baseUrl: string;
+  apiType: string;
+  hasApiKey: boolean;
+  enabled: boolean;
+  isDefault: boolean;
+  models: Array<{ id: string; vision: boolean; enabled: boolean }>;
+}
+
+async function fillAndCreateChannel(
+  page: Page,
+  input: { name: string; baseUrl: string; key: string; apiType: string; vision: boolean; expectedModels: number; allowCustom?: boolean },
+): Promise<void> {
+  const form = page.getByTestId("channel-create-form");
+  await form.getByTestId("channel-name").fill(input.name);
+  await form.getByTestId("channel-base-url").fill(input.baseUrl);
+  await form.getByTestId("channel-api-type").selectOption(input.apiType);
+  await form.getByTestId("channel-api-key").fill(input.key);
+  await form.getByTestId("channel-fetch-models").click();
+  await waitFor(async () => {
+    const rows = await form.getByTestId("channel-model-row").count();
+    return rows >= input.expectedModels ? "ok" : `拉取到的模型行数 ${rows}`;
+  });
+  if (input.vision) await form.getByTestId("channel-model-row").first().getByTestId("channel-model-vision").check();
+  if (input.allowCustom) await form.getByTestId("channel-allow-custom").check();
+  await form.getByTestId("channel-submit").click();
+  await waitFor(async () => {
+    const value = await form.getByTestId("channel-name").inputValue();
+    return value === "" ? "ok" : "创建表单还没有重置";
+  });
+}
+
+async function createChannelsViaUi(page: Page, baseURL: string, urlA: string, urlB: string): Promise<void> {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(`${baseURL}/admin/channels`);
+  await page.getByTestId("channel-create-form").waitFor();
+  await fillAndCreateChannel(page, { name: "E2E 渠道甲", baseUrl: urlA, key: "e2e-channel-key-a", apiType: "openai-completions", vision: true, expectedModels: 2 });
+  await page.getByTestId("channel-card").filter({ hasText: "E2E 渠道甲" }).waitFor();
+  await fillAndCreateChannel(page, { name: "E2E 渠道乙", baseUrl: urlB, key: "e2e-channel-key-b", apiType: "openai-responses", vision: false, expectedModels: 1, allowCustom: true });
+  await page.getByTestId("channel-card").filter({ hasText: "E2E 渠道乙" }).waitFor();
+  await waitFor(async () => ((await page.getByTestId("channel-card").count()) >= 2 ? "ok" : "渠道卡片还没出现"));
+}
+
+async function createBotViaUi(page: Page, baseURL: string, name: string, channelId: string, modelId: string, customModel?: string): Promise<string> {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(baseURL);
+  await page.getByRole("button", { name: "新建 bot" }).click();
+  await page.getByTestId("bot-name").fill(name);
+  await page.getByTestId("bot-channel").selectOption(channelId);
+  if (customModel !== undefined) {
+    await page.getByTestId("bot-model").selectOption("__custom__");
+    await page.getByTestId("bot-custom-model").fill(customModel);
+  } else {
+    await page.getByTestId("bot-model").selectOption(modelId);
+  }
+  const responsePromise = page.waitForResponse((item) => item.url().endsWith("/api/bots") && item.request().method() === "POST");
+  await page.getByTestId("create-bot").click();
+  const response = await responsePromise;
+  if (response.status() !== 201) throw new Error(`界面新建伙伴失败 ${response.status()} ${await response.text()}`);
+  const body = await response.json() as { bot: { id: string } };
+  await page.waitForURL(`${baseURL}/b/${body.bot.id}`);
+  return body.bot.id;
+}
+
+async function deleteBotViaApi(api: HttpClient, baseURL: string, botId: string, csrfToken: string): Promise<void> {
+  const removed = await api.fetch(`${baseURL}/api/bots/${botId}`, { method: "DELETE", headers: { "x-vb-csrf": csrfToken } });
+  if (!removed.ok() && removed.status() !== 404) throw new Error(`删除测试伙伴失败 ${removed.status()} ${await removed.text()}`);
+}
+
+async function probeChannelReply(page: Page, userApi: HttpClient, baseURL: string, botId: string, marker: string): Promise<void> {
+  await page.goto(`${baseURL}/b/${botId}`);
+  await page.getByTestId("message-input").waitFor();
+  const sent = await say(page, botId, "e2e-channel-probe");
+  await waitState(userApi, baseURL, sent.taskId, "succeeded");
+  const { task } = await json<{ task: { conversationId: string | null } }>(userApi, `${baseURL}/api/tasks/${sent.taskId}`);
+  if (!task.conversationId) throw new Error("渠道探针任务没有对话");
+  const { messages } = await json<{ messages: Array<{ role: string; text: string; taskId: string | null }> }>(userApi, `${baseURL}/api/conversations/${task.conversationId}/messages`);
+  if (!messages.some((message) => message.role === "assistant" && message.taskId === sent.taskId && message.text.includes(marker))) {
+    throw new Error(`渠道探针回复没有命中 ${marker}: ${JSON.stringify(messages.slice(-2))}`);
+  }
+}
+
+async function checkChannelVisuals(adminPage: Page, userPage: Page, baseURL: string, botAId: string, shots: string | undefined): Promise<void> {
+  const themes = ["light", "dark"] as const;
+  const sizes = [
+    { width: 1280, height: 800 },
+    { width: 1920, height: 1080 },
+    { width: 768, height: 900 },
+    { width: 375, height: 800 },
+  ];
+  await adminPage.setViewportSize({ width: 1280, height: 800 });
+  await adminPage.goto(`${baseURL}/admin/channels`);
+  await adminPage.getByTestId("channel-card").first().waitFor();
+  for (const theme of themes) {
+    await adminPage.evaluate((name) => {
+      localStorage.setItem("viate-theme", name);
+      document.documentElement.dataset.theme = name;
+    }, theme);
+    for (const size of sizes) {
+      await adminPage.setViewportSize(size);
+      await adminPage.waitForTimeout(240);
+      const overflow = await adminPage.evaluate(() => {
+        const root = document.documentElement;
+        if (root.scrollWidth > root.clientWidth + 1) return `页面横向溢出 ${root.scrollWidth}>${root.clientWidth}`;
+        for (const card of Array.from(document.querySelectorAll('[data-testid="channel-card"]'))) {
+          if (card.scrollWidth > card.clientWidth + 1) return `渠道卡片横向溢出 ${card.scrollWidth}>${card.clientWidth}`;
+        }
+        return "";
+      });
+      if (overflow) throw new Error(`渠道管理 ${theme} ${size.width}px ${overflow}`);
+      if (shots && (size.width === 1280 || size.width === 375)) {
+        await adminPage.screenshot({ path: `${shots}/admin-channels-${theme}-${size.width}.png` });
+      }
+    }
+  }
+  await adminPage.setViewportSize({ width: 1440, height: 900 });
+
+  for (const theme of themes) {
+    for (const size of sizes) {
+      await userPage.setViewportSize(size);
+      await userPage.goto(`${baseURL}/b/${botAId}`);
+      await userPage.evaluate((name) => {
+        localStorage.setItem("viate-theme", name);
+        document.documentElement.dataset.theme = name;
+      }, theme);
+      if (size.width < 1024) await userPage.getByRole("button", { name: "资料", exact: true }).click();
+      await userPage.getByTestId("bot-model-switch").waitFor();
+      await userPage.waitForTimeout(240);
+      const overflow = await userPage.evaluate(() => {
+        const root = document.documentElement;
+        if (root.scrollWidth > root.clientWidth + 1) return `页面横向溢出 ${root.scrollWidth}>${root.clientWidth}`;
+        const section = document.querySelector('[data-testid="bot-model-switch"]');
+        if (section && section.scrollWidth > section.clientWidth + 1) return `渠道切换区横向溢出 ${section.scrollWidth}>${section.clientWidth}`;
+        return "";
+      });
+      if (overflow) throw new Error(`伙伴渠道切换 ${theme} ${size.width}px ${overflow}`);
+      if (shots && (size.width === 1280 || size.width === 375)) {
+        await userPage.screenshot({ path: `${shots}/user-channel-${theme}-${size.width}.png` });
+      }
+    }
+  }
+  await userPage.setViewportSize({ width: 1440, height: 900 });
+}
+
+async function channelFlow(
+  page: Page,
+  adminPage: Page,
+  userApi: HttpClient,
+  adminApi: HttpClient,
+  baseURL: string,
+  primaryBotId: string,
+  userCsrf: string,
+  adminCsrf: string,
+  shots: string | undefined,
+  cleanups: Array<() => Promise<void>>,
+): Promise<void> {
+  const urlA = process.env.VB_E2E_CHANNEL_A_URL;
+  const urlB = process.env.VB_E2E_CHANNEL_B_URL;
+  if (!urlA || !urlB) return;
+  const listed = await json<{ channels: AdminChannelInfo[] }>(adminApi, `${baseURL}/api/admin/model-channels`);
+  const channelA = listed.channels.find((channel) => channel.name === "E2E 渠道甲");
+  const channelB = listed.channels.find((channel) => channel.name === "E2E 渠道乙");
+  if (!channelA || !channelB) throw new Error("后台渠道没有创建成功");
+  if (channelA.apiType !== "openai-completions" || channelB.apiType !== "openai-responses") throw new Error("渠道协议类型不对");
+  if (!channelA.hasApiKey || !channelB.hasApiKey) throw new Error("渠道密钥没有保存");
+  if (JSON.stringify(listed).includes("e2e-channel-key-a") || JSON.stringify(listed).includes("e2e-channel-key-b")) throw new Error("渠道接口返回了明文密钥");
+
+  const catalog = await json<{ channels?: Array<{ id: string; name: string; models: Array<{ id: string }> }> }>(userApi, `${baseURL}/api/models`);
+  const catalogRaw = JSON.stringify(catalog);
+  for (const leak of [urlA, urlB, "127.0.0.1", "e2e-channel-key-a", "e2e-channel-key-b"]) {
+    if (catalogRaw.includes(leak)) throw new Error(`普通用户模型接口泄露了 ${leak}`);
+  }
+  if (!catalog.channels?.some((channel) => channel.id === channelA.id) || !catalog.channels?.some((channel) => channel.id === channelB.id)) throw new Error("普通用户模型接口缺少渠道摘要");
+
+  const primary = await json<{ bot: { model: string; modelChannelId?: string | null } }>(userApi, `${baseURL}/api/bots/${primaryBotId}`);
+  if (primary.bot.modelChannelId !== channelA.id) throw new Error(`开通后的伙伴没有绑定默认本地渠道: ${JSON.stringify(primary.bot)}`);
+  await probeChannelReply(page, userApi, baseURL, primaryBotId, "来自渠道甲（completions）");
+
+  const botAId = await createBotViaUi(page, baseURL, "E2E 甲伙伴", channelA.id, "fake");
+  cleanups.push(async () => deleteBotViaApi(userApi, baseURL, botAId, userCsrf));
+  await probeChannelReply(page, userApi, baseURL, botAId, "来自渠道甲（completions）");
+
+  const botBId = await createBotViaUi(page, baseURL, "E2E 乙伙伴", channelB.id, "e2e-b-model");
+  cleanups.push(async () => deleteBotViaApi(userApi, baseURL, botBId, userCsrf));
+  await probeChannelReply(page, userApi, baseURL, botBId, "来自渠道乙（responses）");
+
+  // B1：自定义模型在资料面板正确回显、保存后不回跳；B2：跨伙伴切换重置未保存草稿。
+  const customBotId = await createBotViaUi(page, baseURL, "E2E 自定义伙伴", channelB.id, "", "my-custom-gpt");
+  cleanups.push(async () => deleteBotViaApi(userApi, baseURL, customBotId, userCsrf));
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(`${baseURL}/b/${customBotId}`);
+  await page.getByTestId("bot-model-switch").waitFor();
+  await waitFor(async () => {
+    const channelValue = await page.getByTestId("profile-channel").inputValue();
+    const modelValue = await page.getByTestId("profile-model").inputValue();
+    const customInput = page.getByTestId("profile-custom-model");
+    const customCount = await customInput.count();
+    const saveDisabled = await page.getByTestId("bot-model-save").isDisabled();
+    if (channelValue !== channelB.id) return `自定义伙伴渠道回显错误 ${channelValue}`;
+    if (modelValue !== "__custom__") return `自定义模型下拉值错误 ${modelValue}`;
+    if (customCount !== 1) return `自定义模型输入框数量 ${customCount}`;
+    if ((await customInput.inputValue()) !== "my-custom-gpt") return `自定义模型回显被改写为 ${await customInput.inputValue()}`;
+    if (!saveDisabled) return "未编辑时保存按钮应禁用";
+    return "ok";
+  });
+  await page.getByTestId("profile-custom-model").fill("my-custom-gpt-2");
+  await waitFor(async () => (!(await page.getByTestId("bot-model-save").isDisabled()) ? "ok" : "修改自定义模型后保存按钮仍禁用"));
+  await page.getByTestId("bot-model-save").click();
+  await page.getByText("已切换，下一次新任务生效").waitFor();
+  await waitFor(async () => {
+    const customInput = page.getByTestId("profile-custom-model");
+    if ((await customInput.count()) !== 1) return "保存后自定义模型输入框消失";
+    const customValue = await customInput.inputValue();
+    if (customValue !== "my-custom-gpt-2") return `保存后自定义模型回跳为 ${customValue}`;
+    if ((await page.getByTestId("profile-channel").inputValue()) !== channelB.id) return "保存后渠道回跳";
+    if (!(await page.getByTestId("bot-model-save").isDisabled())) return "保存后保存按钮应禁用";
+    const saved = await json<{ bot: { model: string; modelChannelId: string | null } }>(userApi, `${baseURL}/api/bots/${customBotId}`);
+    if (saved.bot.model !== "my-custom-gpt-2" || saved.bot.modelChannelId !== channelB.id) return `后端自定义模型未更新 ${JSON.stringify(saved.bot)}`;
+    return "ok";
+  });
+  await page.getByTestId("profile-custom-model").fill("unsaved-draft-model");
+  await waitFor(async () => (!(await page.getByTestId("bot-model-save").isDisabled()) ? "ok" : "草稿状态保存按钮仍禁用"));
+  await page.getByRole("link", { name: /E2E 乙伙伴/ }).click();
+  await page.waitForURL(`${baseURL}/b/${botBId}`);
+  await page.getByTestId("bot-model-switch").waitFor();
+  await waitFor(async () => {
+    const channelValue = await page.getByTestId("profile-channel").inputValue();
+    const modelValue = await page.getByTestId("profile-model").inputValue();
+    const customCount = await page.getByTestId("profile-custom-model").count();
+    const saveDisabled = await page.getByTestId("bot-model-save").isDisabled();
+    if (channelValue !== channelB.id) return `跨伙伴渠道串台 ${channelValue}`;
+    if (modelValue !== "e2e-b-model") return `跨伙伴模型串台 ${modelValue}`;
+    if (customCount !== 0) return `跨伙伴残留自定义输入框 ${customCount}`;
+    if (!saveDisabled) return "跨伙伴后保存按钮误启用";
+    return "ok";
+  });
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(`${baseURL}/b/${botAId}`);
+  await page.getByTestId("bot-model-switch").waitFor();
+  await page.getByTestId("profile-channel").selectOption(channelB.id);
+  await waitFor(async () => ((await page.getByTestId("profile-model").inputValue()) === "e2e-b-model" ? "ok" : "切换渠道后模型没有联动"));
+  await page.getByTestId("bot-model-save").click();
+  await page.getByText("已切换，下一次新任务生效").waitFor();
+  await probeChannelReply(page, userApi, baseURL, botAId, "来自渠道乙（responses）");
+
+  await checkChannelVisuals(adminPage, page, baseURL, botAId, shots);
+
+  await adminPage.setViewportSize({ width: 1280, height: 800 });
+  await adminPage.goto(`${baseURL}/admin/channels`);
+  const cardB = adminPage.getByTestId("channel-card").filter({ hasText: "E2E 渠道乙" });
+  await cardB.waitFor();
+  await cardB.getByTestId("channel-toggle").click();
+  await waitFor(async () => {
+    const rows = (await json<{ channels: AdminChannelInfo[] }>(adminApi, `${baseURL}/api/admin/model-channels`)).channels;
+    return rows.find((channel) => channel.id === channelB.id)?.enabled === false ? "ok" : "渠道乙还没有停用";
+  });
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(`${baseURL}/b/${botAId}`);
+  await page.getByTestId("message-input").waitFor();
+  const blockedTask = await say(page, botAId, "e2e-channel-probe");
+  await waitFor(async () => {
+    const { task } = await json<{ task: { state: string; error: string | null } }>(userApi, `${baseURL}/api/tasks/${blockedTask.taskId}`);
+    if (task.state === "failed") return (task.error ?? "").includes("已停用，请切换渠道或模型") ? "ok" : `任务failed: 错误不对 ${task.error}`;
+    if (task.state === "succeeded" || task.state === "cancelled") return `任务failed: 停用渠道仍执行了 ${task.state}`;
+    return "任务还没有失败";
+  });
+  await page.locator("pre.ui-alert").filter({ hasText: "已停用，请切换渠道或模型" }).waitFor({ timeout: TASK_TIMEOUT_MS });
+
+  const blockedDelete = await adminApi.fetch(`${baseURL}/api/admin/model-channels/${channelA.id}`, {
+    method: "DELETE",
+    headers: { "x-vb-csrf": adminCsrf },
+  });
+  const blockedDeleteBody = await blockedDelete.text();
+  if (blockedDelete.status() !== 409) throw new Error(`删除被引用的渠道应返回 409，实际 ${blockedDelete.status()} ${blockedDeleteBody}`);
+  if (!blockedDeleteBody.includes("伙伴")) throw new Error("删除保护提示不清楚");
+
+  const audit = await json<{ audit: Array<{ action: string; attrs: unknown }> }>(adminApi, `${baseURL}/api/admin/audit?limit=200`);
+  const actions = audit.audit.map((row) => row.action);
+  for (const action of ["channel.create", "channel.disable", "bot.model_switch"]) {
+    if (!actions.includes(action)) throw new Error(`审计日志缺少 ${action}`);
+  }
+  const auditRaw = JSON.stringify(audit);
+  for (const secret of ["e2e-channel-key-a", "e2e-channel-key-b"]) {
+    if (auditRaw.includes(secret)) throw new Error(`审计日志泄露了渠道密钥 ${secret}`);
+  }
+  console.log("local e2e: multi-channel admin, provision/create routing, switch, disable blocking, delete protection, audit and responsive visuals verified");
 }
 
 async function waitQuiet(api: HttpClient, baseURL: string, taskId: string, expectState?: string): Promise<void> {

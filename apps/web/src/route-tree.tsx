@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { createRootRoute, createRoute, Link, Outlet, useRouterState } from "@tanstack/react-router";
 import { useContext, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { AdminApps } from "./admin-apps.js";
+import { AdminChannels } from "./admin-channels.js";
 import { AdminReviews } from "./admin-reviews.js";
 import { AdminLayout, AdminMachines, AdminNav, AdminSettings, AdminTemplates, AdminUsers } from "./admin.js";
 import { AppsPage } from "./apps-page.js";
@@ -122,6 +123,12 @@ const adminTemplatesRoute = createRoute({
   component: AdminTemplates,
 });
 
+const adminChannelsRoute = createRoute({
+  getParentRoute: () => adminRoute,
+  path: "channels",
+  component: AdminChannels,
+});
+
 const adminSettingsRoute = createRoute({
   getParentRoute: () => adminRoute,
   path: "settings",
@@ -170,6 +177,7 @@ export const routeTree = rootRoute.addChildren([
     adminIndexRoute,
     adminMachinesRoute,
     adminTemplatesRoute,
+    adminChannelsRoute,
     adminSettingsRoute,
     adminMetricsRoute,
     adminAuditRoute,

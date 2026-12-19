@@ -33,22 +33,81 @@ function pngChunk(type: string, data: Buffer): Buffer {
   return Buffer.concat([length, body, crc]);
 }
 
-export function startFakeModel(port: number): Promise<import("node:http").Server> {
+export interface FakeModelOptions {
+  /** 多渠道路由测试用：探针请求返回带渠道与协议名的标记。 */
+  label?: string;
+  models?: string[];
+}
+
+export function startFakeModel(port: number, options: FakeModelOptions = {}): Promise<import("node:http").Server> {
   const server = createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
     req.on("end", () => {
       const body = Buffer.concat(chunks).toString("utf8");
-      if (lastUser(body).includes("【bot 消息") && lastUser(body).includes("e2e-cross-boom")) {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname.endsWith("/models")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ object: "list", data: (options.models ?? ["fake"]).map((id) => ({ id, object: "model" })) }));
+        return;
+      }
+      const responses = url.pathname.endsWith("/responses");
+      const chatBody = responses ? responsesToChat(body) : body;
+      if (lastUser(chatBody).includes("【bot 消息") && lastUser(chatBody).includes("e2e-cross-boom")) {
         res.writeHead(400, { "content-type": "text/plain" });
         res.end("LEAK-internal-opt-secret");
         return;
       }
+      if (options.label && lastUser(chatBody).includes("e2e-channel-probe")) {
+        const marker = `来自${options.label}（${responses ? "responses" : "completions"}）`;
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(responses ? responsesTextSse(marker) : textSse(marker));
+        return;
+      }
+      if (responses) {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(responsesTextSse("在"));
+        return;
+      }
       res.writeHead(200, { "content-type": "text/event-stream" });
-      res.end(script(body));
+      res.end(script(chatBody));
     });
   });
   return listen(server, port);
+}
+
+function responsesTextSse(text: string): string {
+  return [
+    `data: ${JSON.stringify({ type: "response.output_text.delta", delta: text })}`,
+    `data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", usage: { input_tokens: 2, output_tokens: 2 } } })}`,
+    "",
+  ].join("\n\n");
+}
+
+function responsesToChat(body: string): string {
+  try {
+    const parsed = JSON.parse(body) as { input?: unknown };
+    const items = Array.isArray(parsed.input) ? parsed.input : [];
+    const messages = items.map((item) => {
+      if (typeof item === "string") return { role: "user", content: item };
+      if (!item || typeof item !== "object") return undefined;
+      const record = item as { role?: unknown; content?: unknown };
+      const role = typeof record.role === "string" ? record.role : "user";
+      const content = record.content;
+      if (typeof content === "string") return { role, content };
+      if (Array.isArray(content)) {
+        const text = content
+          .map((part) => (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string" ? (part as { text: string }).text : ""))
+          .filter((part) => part.length > 0)
+          .join("\n");
+        if (text.length > 0) return { role, content: text };
+      }
+      return { role, content: "" };
+    }).filter((item): item is { role: string; content: string } => item !== undefined);
+    return JSON.stringify({ messages });
+  } catch {
+    return body;
+  }
 }
 
 export function startFakeMachine(port: number, token: string): Promise<import("node:http").Server> {

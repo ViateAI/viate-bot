@@ -9,9 +9,11 @@ import { taskRateWaiting } from "../model-rate.js";
 import { knownToolLabel, redactMessage, redactMessages, redactStep, userShowsProcess } from "../agent/process-detail.js";
 import { reportedElapsedMs } from "../task-limits.js";
 import { authenticated } from "../auth.js";
-import { BotRejected, createBot, deleteBot } from "../bot-service.js";
+import { BotRejected, createBot, deleteBot, switchBotModel } from "../bot-service.js";
 import type { ControlConfig } from "../config.js";
-import { botRepository } from "../db/bots.js";
+import { botRepository, type BotRecord } from "../db/bots.js";
+import { auditRepository } from "../db/audit.js";
+import { ChannelError, userChannelViews } from "../model-channels.js";
 import { chatRepository, ConversationBusy } from "../db/chat.js";
 import { acceptRemoteRisk } from "../agent/remote-uncertain.js";
 import { remoteUncertain } from "../agent/remote-uncertain.js";
@@ -19,7 +21,7 @@ import type { AppDatabase } from "../db/index.js";
 import { memoryRepository } from "../db/memories.js";
 import { quotaRepository } from "../db/quotas.js";
 import type { CredentialProvider } from "../providers.js";
-import { userScope } from "../scope.js";
+import { adminScope, userScope } from "../scope.js";
 import type { UploadStorage } from "../uploads/storage.js";
 import { discardUpload } from "../uploads/store.js";
 import { uploadPredatesStorage } from "../uploads/switch.js";
@@ -73,31 +75,71 @@ export function registerChatRoutes(app: FastifyInstance, deps: ChatRouteDeps): v
     const body = record(request.body);
     const name = typeof body.name === "string" ? body.name.trim() : "";
     const model = typeof body.model === "string" ? body.model.trim() : "";
+    const channelId = typeof body.channelId === "string" ? body.channelId.trim() : "";
     const instructions = typeof body.instructions === "string" ? body.instructions : undefined;
-    if (!name || !model) return reply.code(400).send({ error: "需要名字和模型" });
+    if (!name || (!model && !channelId)) return reply.code(400).send({ error: "需要名字和模型" });
     try {
       const created = await createBot(
-        {
-          db: deps.db,
-          key: deps.key,
-          credentials: deps.credentials,
-          providerId: deps.providerId,
-          allowModel: (candidate) => deps.config.models.length === 0 || deps.config.models.includes(candidate),
-          maxBots: (current) => {
-            const quota = quotaRepository(deps.db).find(current);
-            if (!quota) throw new BotRejected("尚未开通，请联系管理员", 403);
-            return quota.maxBots;
-          },
-          ensureMachine: deps.ensureMachine,
-        },
+        botDeps(),
         scope,
-        { name, model, ...(instructions !== undefined ? { instructions } : {}) },
+        {
+          name,
+          model,
+          ...(channelId ? { channelId } : {}),
+          ...(instructions !== undefined ? { instructions } : {}),
+        },
       );
       return reply.code(201).send({ bot: botView(created, bots.primaryId(scope) === created.id) });
     } catch (error) {
       return sendError(reply, error);
     }
   });
+
+  app.patch<{ Params: { id: string } }>("/api/bots/:id", async (request, reply) => {
+    const scope = scopeOf(request, reply);
+    if (!scope) return;
+    const body = record(request.body);
+    if (!("channelId" in body) && !("model" in body)) return reply.code(400).send({ error: "需要渠道或模型" });
+    if ("channelId" in body && body.channelId !== null && typeof body.channelId !== "string") {
+      return reply.code(400).send({ error: "channelId 必须是字符串或 null" });
+    }
+    if ("model" in body && typeof body.model !== "string") {
+      return reply.code(400).send({ error: "model 必须是字符串" });
+    }
+    const before = bots.findById(scope, request.params.id);
+    if (!before) return reply.code(404).send({ error: "找不到 bot" });
+    try {
+      const updated = await switchBotModel(botDeps(), scope, request.params.id, {
+        ...("channelId" in body ? { channelId: body.channelId as string | null } : {}),
+        ...(typeof body.model === "string" ? { model: body.model } : {}),
+      });
+      auditRepository(deps.db).write(adminScope(scope.userId), "bot.model_switch", updated.id, {
+        fromChannelId: before.modelChannelId,
+        fromModel: before.model,
+        toChannelId: updated.modelChannelId,
+        toModel: updated.model,
+      });
+      return { bot: botView(updated, bots.primaryId(scope) === updated.id) };
+    } catch (error) {
+      return sendError(reply, error);
+    }
+  });
+
+  function botDeps() {
+    return {
+      db: deps.db,
+      key: deps.key,
+      credentials: deps.credentials,
+      providerId: deps.providerId,
+      allowModel: (candidate: string) => deps.config.models.length === 0 || deps.config.models.includes(candidate),
+      maxBots: (current: ReturnType<typeof userScope>) => {
+        const quota = quotaRepository(deps.db).find(current);
+        if (!quota) throw new BotRejected("尚未开通，请联系管理员", 403);
+        return quota.maxBots;
+      },
+      ensureMachine: deps.ensureMachine,
+    };
+  }
 
   app.get<{ Params: { id: string } }>("/api/bots/:id", async (request, reply) => {
     const scope = scopeOf(request, reply);
@@ -327,7 +369,11 @@ export function registerChatRoutes(app: FastifyInstance, deps: ChatRouteDeps): v
   app.get("/api/models", async (request, reply) => {
     const scope = scopeOf(request, reply);
     if (!scope) return;
-    return { models: deps.config.models, unrestricted: deps.config.models.length === 0 };
+    return {
+      models: deps.config.models,
+      unrestricted: deps.config.models.length === 0,
+      channels: userChannelViews(deps.db),
+    };
   });
 }
 
@@ -341,7 +387,7 @@ function scopeOf(request: { id?: string }, reply: { code: (status: number) => { 
 }
 
 function botView(
-  bot: { id: string; name: string; bio: string; avatar: string | null; model: string; instructions: string; updatedAt: string },
+  bot: Pick<BotRecord, "id" | "name" | "bio" | "avatar" | "model" | "modelChannelId" | "instructions" | "updatedAt">,
   primary = false,
 ) {
   return {
@@ -350,6 +396,7 @@ function botView(
     bio: bot.bio,
     avatar: bot.avatar,
     model: bot.model,
+    modelChannelId: bot.modelChannelId,
     instructions: bot.instructions,
     updatedAt: bot.updatedAt,
     primary,
@@ -362,7 +409,7 @@ function record(body: unknown): Record<string, unknown> {
 }
 
 function sendError(reply: { code: (status: number) => { send: (body: unknown) => unknown } }, error: unknown) {
-  if (error instanceof ChatError || error instanceof BotRejected) {
+  if (error instanceof ChatError || error instanceof BotRejected || error instanceof ChannelError) {
     return reply.code(error.statusCode).send({ error: error.message });
   }
   console.error("对话请求失败", error instanceof Error ? error.message : "unknown");

@@ -43,6 +43,7 @@ import { proposalSummary, proposeApprovalRuleTool } from "../approvals/propose-t
 import { budgetFailure, resolveTaskTokenBudget } from "../task-budget.js";
 import { AVATAR_MAX_BYTES } from "./avatar.js";
 import { readModelLimits, resolveModelLimit } from "../model-limits.js";
+import { ChannelError, channelRuntimeForBot, checkChannelModelSelection, modelChannelRepository, type ModelChannelRecord } from "../model-channels.js";
 import { buildSystemPrompt, formatMemorySection, installedAppsBlock, latestUserText, statusBlock } from "./prompt.js";
 import { SKILL_PROPOSAL_GUIDANCE } from "./prompt.js";
 import type { ChatHub } from "./events.js";
@@ -157,6 +158,8 @@ interface Live extends QueuedTask {
   truncateNextTools: boolean;
   browser?: BoundBrowser;
   files?: MachinedClient;
+  /** 本次任务解析出的看图能力，任务开始后随任务固定。 */
+  vision: boolean;
 }
 
 function catalogDeps(deps: ChatServiceDeps): CatalogDeps {
@@ -711,7 +714,7 @@ export function createChatService(deps: ChatServiceDeps) {
       }
       const row = persistUser(scope, conversation.id, message, live.id, stamped);
       saved.add(message);
-      if (attachments.length > 0) await showAttachments(message, row.id, stamped, deps.config.visionModels.includes(bot.model), live.userId);
+      if (attachments.length > 0) await showAttachments(message, row.id, stamped, live.vision, live.userId);
       if (input.mode === "steer") live.agent.steer(message);
       else live.agent.followUp(message);
       return { conversationId: conversation.id, taskId: live.id, messageId: row.id };
@@ -954,6 +957,7 @@ export function createChatService(deps: ChatServiceDeps) {
       preserveWait: false,
       lengthContinuations: 0,
       truncateNextTools: false,
+      vision: false,
     };
     running.set(task.id, live);
     liveByBot.set(task.botId, live);
@@ -985,6 +989,15 @@ export function createChatService(deps: ChatServiceDeps) {
       const contextRows = chat.listContextMessages(scope, live.conversationId) ?? [];
       const untilMessageId = chat.readSummary(scope, live.conversationId)?.untilMessageId;
       publishTask(live.userId, live.conversationId, live.id);
+      const bot = botRepository(deps.db).findById(scope, live.botId);
+      if (!bot) throw new ChatError("找不到 bot", 404);
+      // 绑定渠道停用、模型停用或被移除时，在启动任务与机器之前明确拒绝。
+      const runtime = resolveBotRuntime(bot);
+      live.vision = runtime.vision;
+      if (live.stopRequested) {
+        finish(scope, live, "cancelled", null, seq);
+        return;
+      }
       const endpoint = await deps.prepareEndpoint(live.userId, (phase) => {
         deps.hub.publish(live.conversationId, { type: "machine", conversationId: live.conversationId, phase });
       });
@@ -992,9 +1005,7 @@ export function createChatService(deps: ChatServiceDeps) {
         finish(scope, live, "cancelled", null, seq);
         return;
       }
-      const bot = botRepository(deps.db).findById(scope, live.botId);
-      if (!bot) throw new ChatError("找不到 bot", 404);
-      const secret = secretFor(bot);
+      const secret = runtime.secret;
       const gatewayTask: GatewayTask = {
         taskId: live.id,
         botId: live.botId,
@@ -1011,6 +1022,7 @@ export function createChatService(deps: ChatServiceDeps) {
         activeMs: restored.activeMs,
         segmentStartedAt: restored.segmentStartedAt,
         tokenBudget,
+        ...(runtime.localChannel ? { localChannel: true } : {}),
       };
       chat.updateTask(scope, live.id, { usageJson: taskUsageJson(gatewayTask) });
       deps.tasks.set(live.id, gatewayTask);
@@ -1024,7 +1036,7 @@ export function createChatService(deps: ChatServiceDeps) {
         groups: tail.groups,
       };
       const presented = await presentForModel(loaded.entries, {
-        vision: deps.config.visionModels.includes(bot.model),
+        vision: runtime.vision,
         storage: deps.uploads,
         userId: live.userId,
         unavailable: (id) => uploadUnavailable(live.userId, id),
@@ -1255,7 +1267,7 @@ export function createChatService(deps: ChatServiceDeps) {
             ]
           : []),
         ...browserTools(bound),
-        ...(deps.config.visionModels.includes(bot.model) ? [browserScreenshotTool(bound)] : []),
+        ...(runtime.vision ? [browserScreenshotTool(bound)] : []),
         secretTool,
         saveSecretFromMachineTool({
           userId: live.userId,
@@ -1309,7 +1321,17 @@ export function createChatService(deps: ChatServiceDeps) {
           userId: live.userId,
           botId: bot.id,
           taskId: live.id,
-          allowModel: (candidate) => deps.config.models.length === 0 || deps.config.models.includes(candidate),
+          allowModel: (candidate) => {
+            if (!bot.modelChannelId) return deps.config.models.length === 0 || deps.config.models.includes(candidate);
+            const channel = modelChannelRepository(deps.db).findById(bot.modelChannelId);
+            if (!channel || !channel.enabled) return false;
+            try {
+              checkChannelModelSelection(channel, candidate);
+              return true;
+            } catch {
+              return false;
+            }
+          },
           confineNow: () => settingsRepository(deps.db).fsConfine(),
           confinePolicyNow: () => {
             const config = settingsRepository(deps.db).fsConfineConfig();
@@ -1431,15 +1453,22 @@ export function createChatService(deps: ChatServiceDeps) {
         };
         return tool;
       });
-      const model = buildModel(deps.config, bot.model);
-      const limits = resolveModelLimit(readModelLimits(deps.db), bot.model, {
-        contextTokens: deps.config.modelContextTokens,
-        maxTokens: deps.config.modelMaxTokens,
+      const limits = runtime.localChannel
+        ? { contextTokens: runtime.contextTokens, maxTokens: runtime.maxTokens }
+        : resolveModelLimit(readModelLimits(deps.db), bot.model, {
+            contextTokens: deps.config.modelContextTokens,
+            maxTokens: deps.config.modelMaxTokens,
+          });
+      const model = buildModel(deps.config, bot.model, {
+        ...(runtime.localChannel ? { api: runtime.channel!.apiType, baseUrl: runtime.channel!.baseUrl } : {}),
+        input: runtime.vision ? ["text", "image"] : ["text"],
+        contextWindow: limits.contextTokens,
+        maxTokens: limits.maxTokens,
       });
       model.contextWindow = limits.contextTokens;
       model.maxTokens = limits.maxTokens;
       const compactLive = (next: AgentMessage[], force: boolean, signal?: AbortSignal) => {
-        const cropped = cropUserImages(next, { vision: deps.config.visionModels.includes(bot.model) });
+        const cropped = cropUserImages(next, { vision: runtime.vision });
         // 裁图副本仍代表同一条入库消息，否则摘要不能覆盖这条消息及之后的通知。
         for (const [index, message] of cropped.entries()) {
           const original = next[index]!;
@@ -1582,7 +1611,7 @@ export function createChatService(deps: ChatServiceDeps) {
           return;
         }
       }
-      await takeParkedMessages(scope, live, transcript, deps.config.visionModels.includes(bot.model), new Set(presented.map((entry) => entry.id)));
+      await takeParkedMessages(scope, live, transcript, runtime.vision, new Set(presented.map((entry) => entry.id)));
       const appsText = installedAppsBlock(installsForModelContext(catalog, live.userId, live.botId).map((app) => ({
         name: app.name,
         version: app.version,
@@ -1974,6 +2003,39 @@ export function createChatService(deps: ChatServiceDeps) {
     } catch {
       return undefined;
     }
+  }
+
+  function resolveBotRuntime(bot: BotRecord): {
+    secret: string;
+    vision: boolean;
+    localChannel: boolean;
+    contextTokens: number;
+    maxTokens: number;
+    channel?: ModelChannelRecord;
+  } {
+    try {
+      const channel = channelRuntimeForBot(deps.db, deps.key, deps.config, bot);
+      if (channel) {
+        return {
+          secret: channel.secret,
+          vision: channel.vision,
+          localChannel: true,
+          contextTokens: channel.contextTokens,
+          maxTokens: channel.maxTokens,
+          channel: channel.channel,
+        };
+      }
+    } catch (error) {
+      if (error instanceof ChannelError) throw new ChatError(error.message, error.statusCode);
+      throw error;
+    }
+    return {
+      secret: secretFor(bot),
+      vision: deps.config.visionModels.includes(bot.model),
+      localChannel: false,
+      contextTokens: deps.config.modelContextTokens,
+      maxTokens: deps.config.modelMaxTokens,
+    };
   }
 
   function secretFor(bot: BotRecord): string {

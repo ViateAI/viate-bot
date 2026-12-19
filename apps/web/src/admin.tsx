@@ -3,6 +3,8 @@ import { readQuotaForm } from "./quota-input.js";
 import { Link, Outlet, useRouterState } from "@tanstack/react-router";
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { api, type Me } from "./api.js";
+import type { AdminChannel } from "./admin-channels.js";
+import { ChannelModelPicker, firstChannelModel } from "./model-picker.js";
 import { ScanRow } from "./scan-row.js";
 import { workPageFrame } from "./work-layout.js";
 
@@ -31,6 +33,7 @@ interface Template {
   description: string;
   instructions: string;
   defaultModel: string;
+  defaultChannelId?: string | null;
   initialMemories: string[];
   welcome: string;
   spec?: { cpu: number; memMb: number; diskGb: number } | null;
@@ -246,6 +249,7 @@ export function AdminNav() {
       <AdminTab to="/admin" testId="admin-users-link">分诊 / 用户</AdminTab>
       <AdminTab to="/admin/machines" testId="admin-machines-link">机器</AdminTab>
       <AdminTab to="/admin/templates" testId="admin-templates-link">模板</AdminTab>
+      <AdminTab to="/admin/channels" testId="admin-channels-link">渠道</AdminTab>
       <AdminTab to="/admin/settings" testId="admin-settings-link">设置</AdminTab>
       <AdminTab to="/admin/metrics" testId="admin-metrics-link">看板</AdminTab>
       <AdminTab to="/admin/audit" testId="admin-audit-link">审计</AdminTab>
@@ -258,7 +262,7 @@ export function AdminNav() {
   );
 }
 
-function AdminTab({ to, testId, children }: { to: "/admin" | "/admin/machines" | "/admin/templates" | "/admin/settings" | "/admin/metrics" | "/admin/audit" | "/admin/feed" | "/admin/apps" | "/admin/app-reviews"; testId: string; children: ReactNode }) {
+function AdminTab({ to, testId, children }: { to: "/admin" | "/admin/machines" | "/admin/templates" | "/admin/channels" | "/admin/settings" | "/admin/metrics" | "/admin/audit" | "/admin/feed" | "/admin/apps" | "/admin/app-reviews"; testId: string; children: ReactNode }) {
   return (
     <Link
       to={to}
@@ -288,6 +292,7 @@ export function AdminUsers() {
   const reviews = useQuery({ queryKey: ["admin-app-reviews"], queryFn: () => api<{ pendingCount: number }>("/api/admin/app-reviews") });
   const machines = useQuery({ queryKey: ["admin-machines"], queryFn: () => api<{ machines: Array<{ state: string }> }>("/api/admin/machines") });
   const templates = useQuery({ queryKey: ["admin-templates"], queryFn: () => api<{ templates: Template[] }>("/api/admin/templates") });
+  const channelCatalog = useQuery({ queryKey: ["admin-channels"], queryFn: () => api<{ channels: AdminChannel[] }>("/api/admin/model-channels") });
   const settings = useQuery({
     queryKey: ["admin-settings"],
     queryFn: () => api<{
@@ -296,7 +301,17 @@ export function AdminUsers() {
       provisionDefaults: { maxBots: number; maxConcurrentTasks: number; maxRoutines: number; models: string[] };
     }>("/api/admin/settings"),
   });
+  const localChannels = (channelCatalog.data?.channels ?? [])
+    .filter((channel) => channel.enabled)
+    .map((channel) => ({
+      id: channel.id,
+      name: channel.name,
+      isDefault: channel.isDefault,
+      allowCustomModels: channel.allowCustomModels,
+      models: channel.models.filter((model) => model.enabled).map((model) => ({ id: model.id, label: model.label || model.id, vision: model.vision })),
+    }));
   const [userId, setUserId] = useState("");
+  const [localChannelId, setLocalChannelId] = useState("");
   const [email, setEmail] = useState("");
   const [channelId, setChannelId] = useState("");
   const [templateId, setTemplateId] = useState("general");
@@ -330,9 +345,18 @@ export function AdminUsers() {
   const durationValue = active?.taskMaxDurationSec ?? (selectedTemplate?.taskMaxDurationSec == null ? "" : String(selectedTemplate.taskMaxDurationSec));
   const configuredModels = defaults?.models ?? [];
   const templateModel = selectedTemplate?.defaultModel.trim() ?? "";
-  const defaultModel = configuredModels.length > 0
+  const hasDefaultLocal = localChannels.some((channel) => channel.isDefault);
+  const selectedLocalChannel = localChannels.find((channel) => channel.id === localChannelId)
+    ?? localChannels.find((channel) => channel.id === (selectedTemplate?.defaultChannelId ?? ""))
+    ?? localChannels.find((channel) => channel.isDefault);
+  const envModelDefault = configuredModels.length > 0
     ? (templateModel && configuredModels.includes(templateModel) ? templateModel : configuredModels[0] ?? "")
     : templateModel;
+  const defaultModel = selectedLocalChannel
+    ? (templateModel && (selectedLocalChannel.models.some((item) => item.id === templateModel) || selectedLocalChannel.allowCustomModels)
+        ? templateModel
+        : firstChannelModel(selectedLocalChannel))
+    : envModelDefault;
   const modelValue = model ?? defaultModel;
   const provision = useMutation({
     mutationFn: () => {
@@ -349,17 +373,24 @@ export function AdminUsers() {
       });
       Object.assign(nextErrors, read.errors);
       if (!modelValue.trim()) nextErrors.model = "没有可用模型";
-      else if (configuredModels.length > 0 && !configuredModels.includes(modelValue)) nextErrors.model = `模型不在白名单内: ${modelValue}`;
+      else if (selectedLocalChannel) {
+        if (!selectedLocalChannel.allowCustomModels && !selectedLocalChannel.models.some((item) => item.id === modelValue)) {
+          nextErrors.model = `模型不在渠道可用列表内: ${modelValue}`;
+        }
+      } else if (configuredModels.length > 0 && !configuredModels.includes(modelValue)) nextErrors.model = `模型不在白名单内: ${modelValue}`;
       setFieldErrors(nextErrors);
       if (!read.numbers || Object.keys(nextErrors).length > 0) throw new Error("请修正标出的字段");
       const numbers = read.numbers;
+      const provisionChannel = localChannels.length > 0
+        ? (localChannelId.trim() || undefined)
+        : (channelId.trim() || settings.data?.defaultChannel || undefined);
       return api<{ apps?: InstalledAppResult[] }>("/api/admin/users/provision", {
         method: "POST",
         body: JSON.stringify({
           ...(selected?.id ? { userId: selected.id } : {}),
           ...(selected?.subject ? { subject: selected.subject, email: selected.email, name: selected.name } : {}),
           ...(!selected ? { email: email.trim() } : {}),
-          channelId: channelId.trim() || settings.data?.defaultChannel || undefined,
+          ...(provisionChannel ? { channelId: provisionChannel } : {}),
           spec: specValue,
           templateId: templateId || "general",
           model: modelValue,
@@ -426,7 +457,11 @@ export function AdminUsers() {
       });
       Object.assign(nextErrors, read.errors);
       if (!modelValue.trim()) nextErrors.model = "没有可用模型";
-      else if (configuredModels.length > 0 && !configuredModels.includes(modelValue)) nextErrors.model = `模型不在白名单内: ${modelValue}`;
+      else if (selectedLocalChannel) {
+        if (!selectedLocalChannel.allowCustomModels && !selectedLocalChannel.models.some((item) => item.id === modelValue)) {
+          nextErrors.model = `模型不在渠道可用列表内: ${modelValue}`;
+        }
+      } else if (configuredModels.length > 0 && !configuredModels.includes(modelValue)) nextErrors.model = `模型不在白名单内: ${modelValue}`;
       const targets: Array<{ userId?: string; subject?: string; email?: string; name?: string }> = unprovisioned
         .filter((user) => batchTargets.includes(userKey(user)))
         .map((user) => (user.id ? { userId: user.id } : { ...(user.subject ? { subject: user.subject } : {}), email: user.email, name: user.name }));
@@ -435,7 +470,9 @@ export function AdminUsers() {
       setFieldErrors(nextErrors);
       if (!read.numbers || Object.keys(nextErrors).length > 0) throw new Error("请修正标出的字段");
       const numbers = read.numbers;
-      const channel = channelId.trim() || settings.data?.defaultChannel || "";
+      const channel = localChannels.length > 0
+        ? localChannelId.trim()
+        : channelId.trim() || settings.data?.defaultChannel || "";
       return api<BatchResult>("/api/admin/users/provision-batch", {
         method: "POST",
         body: JSON.stringify({
@@ -522,21 +559,44 @@ export function AdminUsers() {
             ))}
           </select>
         </label>
-        <label className="grid gap-1 text-sm">
-          渠道 ID（留空使用默认渠道）
-          <input data-testid="provision-channel" className={field} value={channelId} placeholder={settings.data?.defaultChannel ?? "用户的首个授权渠道"} onChange={(event) => setChannelId(event.target.value)} />
-        </label>
-        <label className="grid gap-1 text-sm">
-          模型
-          {configuredModels.length > 0 ? (
-            <select data-testid="provision-model" className={field} value={modelValue} onChange={(event) => setModel(event.target.value)}>
-              {configuredModels.map((name) => <option key={name} value={name}>{name}</option>)}
-            </select>
-          ) : (
-            <input data-testid="provision-model" className={field} value={modelValue} onChange={(event) => setModel(event.target.value)} />
-          )}
-          {fieldErrors.model ? <span className="text-danger">{fieldErrors.model}</span> : null}
-        </label>
+        {localChannels.length > 0 ? (
+          <>
+            <ChannelModelPicker
+              channels={localChannels}
+              channelId={localChannelId}
+              model={modelValue}
+              onChange={(next) => {
+                setLocalChannelId(next.channelId);
+                setModel(next.model || null);
+              }}
+              prefix="provision"
+              allowEmptyChannel
+              emptyChannelLabel="按模板 / 默认渠道"
+              error={fieldErrors.model}
+            />
+            {!hasDefaultLocal && !selectedTemplate?.defaultChannelId ? (
+              <p className="text-xs text-muted md:col-span-4">当前没有启用的全站默认渠道；未显式选择渠道时将按环境变量兜底。</p>
+            ) : null}
+          </>
+        ) : (
+          <>
+            <label className="grid gap-1 text-sm">
+              渠道 ID（留空使用默认渠道）
+              <input data-testid="provision-channel" className={field} value={channelId} placeholder={settings.data?.defaultChannel ?? "用户的首个授权渠道"} onChange={(event) => setChannelId(event.target.value)} />
+            </label>
+            <label className="grid gap-1 text-sm">
+              模型
+              {configuredModels.length > 0 ? (
+                <select data-testid="provision-model" className={field} value={modelValue} onChange={(event) => setModel(event.target.value)}>
+                  {configuredModels.map((name) => <option key={name} value={name}>{name}</option>)}
+                </select>
+              ) : (
+                <input data-testid="provision-model" className={field} value={modelValue} onChange={(event) => setModel(event.target.value)} />
+              )}
+              {fieldErrors.model ? <span className="text-danger">{fieldErrors.model}</span> : null}
+            </label>
+          </>
+        )}
         <label className="grid gap-1 text-sm">
           bot 数
           <input data-testid="provision-bots" className={field} value={botsValue} onChange={(event) => patchDraft({ maxBots: event.target.value })} />
@@ -1015,17 +1075,28 @@ export function AdminTemplates() {
   const queryClient = useQueryClient();
   const templates = useQuery({ queryKey: ["admin-templates"], queryFn: () => api<{ templates: Template[] }>("/api/admin/templates") });
   const apps = useQuery({ queryKey: ["admin-apps"], queryFn: () => api<{ apps: AdminCatalogApp[] }>("/api/admin/apps") });
+  const channelCatalog = useQuery({ queryKey: ["admin-channels"], queryFn: () => api<{ channels: AdminChannel[] }>("/api/admin/model-channels") });
+  const templateChannels = (channelCatalog.data?.channels ?? []).map((channel) => ({
+    id: channel.id,
+    name: channel.name,
+    isDefault: channel.isDefault,
+    allowCustomModels: channel.allowCustomModels,
+    models: channel.models.map((model) => ({ id: model.id, label: model.label || model.id, vision: model.vision })),
+  }));
   const catalog = (apps.data?.apps ?? []).filter((app) => app.source !== "user");
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [instructions, setInstructions] = useState("");
   const [defaultModel, setDefaultModel] = useState("");
+  const [defaultChannelId, setDefaultChannelId] = useState("");
   const [welcome, setWelcome] = useState("");
   const [initialMemories, setInitialMemories] = useState("");
   const [resource, setResource] = useState<TemplateResourceDraft>(emptyResourceDraft);
   const [formError, setFormError] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editResource, setEditResource] = useState<TemplateResourceDraft>(emptyResourceDraft);
+  const [editModel, setEditModel] = useState("");
+  const [editChannelId, setEditChannelId] = useState("");
   const [editError, setEditError] = useState("");
   const create = useMutation({
     mutationFn: () => {
@@ -1040,6 +1111,7 @@ export function AdminTemplates() {
           description,
           instructions,
           defaultModel,
+          ...(defaultChannelId ? { defaultChannelId } : {}),
           welcome,
           initialMemories: initialMemories.split("\n").map((line) => line.trim()).filter((line) => line.length > 0),
           ...(parsed.spec ? { spec: parsed.spec } : {}),
@@ -1058,6 +1130,7 @@ export function AdminTemplates() {
       setDescription("");
       setInstructions("");
       setDefaultModel("");
+      setDefaultChannelId("");
       setWelcome("");
       setInitialMemories("");
       setResource(emptyResourceDraft());
@@ -1067,13 +1140,15 @@ export function AdminTemplates() {
     onError: (caught: Error) => setFormError(caught.message),
   });
   const save = useMutation({
-    mutationFn: (input: { id: string; resource: TemplateResourceDraft }) => {
+    mutationFn: (input: { id: string; resource: TemplateResourceDraft; model: string; channelId: string }) => {
       const read = parseResource(input.resource);
       if (!read.parsed) throw new Error(read.error ?? "模板资源字段有误");
       const parsed = read.parsed;
       return api(`/api/admin/templates/${input.id}`, {
         method: "PATCH",
         body: JSON.stringify({
+          defaultModel: input.model,
+          defaultChannelId: input.channelId || null,
           spec: parsed.spec,
           maxBots: parsed.maxBots,
           maxConcurrentTasks: parsed.maxConcurrentTasks,
@@ -1120,6 +1195,7 @@ export function AdminTemplates() {
                   {template.description ? <span>{template.description}</span> : null}
                   <span>规格 {template.spec ? `${template.spec.cpu} CPU / ${template.spec.memMb} MB / ${template.spec.diskGb} GB` : "默认"} · 伙伴 {limitText(template.maxBots)} · 并发 {limitText(template.maxConcurrentTasks)} · 定时 {limitText(template.maxRoutines)}</span>
                   <span>任务上限 token {limitText(template.taskTokenBudget)} · 步数 {limitText(template.taskMaxSteps)} · 时长秒 {limitText(template.taskMaxDurationSec)}</span>
+                  <span>默认模型 {template.defaultModel || "未指定"} · 默认渠道 {template.defaultChannelId ? (templateChannels.find((channel) => channel.id === template.defaultChannelId)?.name ?? template.defaultChannelId) : "按全站默认"}</span>
                   <span>应用 {template.preinstalledAppIds && template.preinstalledAppIds.length > 0 ? template.preinstalledAppIds.join("、") : "无"}</span>
                 </span>
               )}
@@ -1131,6 +1207,8 @@ export function AdminTemplates() {
                   onClick={() => {
                     setEditingId(template.id);
                     setEditResource(resourceDraftFrom(template));
+                    setEditModel(template.defaultModel);
+                    setEditChannelId(template.defaultChannelId ?? "");
                     setEditError("");
                   }}
                 >
@@ -1145,10 +1223,26 @@ export function AdminTemplates() {
                 className="mb-3 grid gap-3 rounded-xl border border-line bg-canvas p-4"
                 onSubmit={(event) => {
                   event.preventDefault();
-                  save.mutate({ id: template.id, resource: editResource });
+                  save.mutate({ id: template.id, resource: editResource, model: editModel, channelId: editChannelId });
                 }}
               >
                 <p className="text-sm text-muted">留空的数字会清除该模板设置，改为沿用全局。</p>
+                {templateChannels.length > 0 ? (
+                  <ChannelModelPicker
+                    channels={templateChannels}
+                    channelId={editChannelId}
+                    model={editModel}
+                    onChange={(next) => {
+                      setEditChannelId(next.channelId);
+                      setEditModel(next.model);
+                    }}
+                    prefix="template-edit"
+                    allowEmptyChannel
+                    emptyChannelLabel="不指定渠道（按全站默认 / 环境兜底）"
+                  />
+                ) : (
+                  <label className="grid gap-1 text-sm">默认模型 <input data-testid="template-edit-default-model" className={field} value={editModel} onChange={(event) => setEditModel(event.target.value)} /></label>
+                )}
                 <TemplateResourceFields draft={editResource} onChange={setEditResource} catalog={catalog} prefix="template-edit" />
                 <div className="flex flex-wrap gap-2">
                   <button data-testid="template-edit-save" className={button} type="submit" disabled={save.isPending}>保存</button>
@@ -1170,7 +1264,22 @@ export function AdminTemplates() {
         <label className="grid gap-1 text-sm">名字 <input data-testid="template-name" className={field} value={name} onChange={(event) => setName(event.target.value)} required /></label>
         <label className="grid gap-1 text-sm">说明 <input className={field} value={description} onChange={(event) => setDescription(event.target.value)} /></label>
         <label className="grid gap-1 text-sm">指令 <textarea className={field} value={instructions} onChange={(event) => setInstructions(event.target.value)} /></label>
-        <label className="grid gap-1 text-sm">默认模型 <input className={field} value={defaultModel} onChange={(event) => setDefaultModel(event.target.value)} /></label>
+        {templateChannels.length > 0 ? (
+          <ChannelModelPicker
+            channels={templateChannels}
+            channelId={defaultChannelId}
+            model={defaultModel}
+            onChange={(next) => {
+              setDefaultChannelId(next.channelId);
+              setDefaultModel(next.model);
+            }}
+            prefix="template"
+            allowEmptyChannel
+            emptyChannelLabel="不指定渠道（按全站默认 / 环境兜底）"
+          />
+        ) : (
+          <label className="grid gap-1 text-sm">默认模型 <input data-testid="template-default-model" className={field} value={defaultModel} onChange={(event) => setDefaultModel(event.target.value)} /></label>
+        )}
         <label className="grid gap-1 text-sm">欢迎消息 <input className={field} value={welcome} onChange={(event) => setWelcome(event.target.value)} /></label>
         <label className="grid gap-1 text-sm">初始记忆 <textarea className={field} placeholder="一行一条" value={initialMemories} onChange={(event) => setInitialMemories(event.target.value)} /></label>
         <TemplateResourceFields draft={resource} onChange={setResource} catalog={catalog} prefix="template" />
@@ -1343,7 +1452,7 @@ export function AdminSettings() {
           <input data-testid="default-channel" className={field} value={channel} placeholder={settings.data.defaultChannel ?? ""} onChange={(event) => setChannel(event.target.value)} />
         </label>
       ) : (
-        <p className="text-sm text-muted">当前未接 viate，没有默认渠道。</p>
+        <p className="text-sm text-muted">模型渠道在 <a href="/admin/channels" className="underline">渠道</a> 页管理；未配置本地渠道时沿用启动环境变量。</p>
       )}
       <label className="flex items-start gap-2 text-sm">
         <input

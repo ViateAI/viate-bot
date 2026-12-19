@@ -83,6 +83,8 @@ export interface BotTemplate {
   description: string;
   instructions: string;
   defaultModel: string;
+  /** 开通时优先选用的本地模型渠道 id。缺省表示按全站默认渠道或环境兜底。 */
+  defaultChannelId?: string;
   initialMemories: string[];
   welcome: string;
   spec?: { cpu: number; memMb: number; diskGb: number };
@@ -228,6 +230,9 @@ function parseTemplates(value: unknown): BotTemplate[] {
       description: typeof record.description === "string" ? record.description : "",
       instructions: typeof record.instructions === "string" ? record.instructions : "",
       defaultModel: typeof record.defaultModel === "string" ? record.defaultModel : "",
+      ...(typeof record.defaultChannelId === "string" && record.defaultChannelId.trim().length > 0
+        ? { defaultChannelId: record.defaultChannelId.trim() }
+        : {}),
       initialMemories: Array.isArray(record.initialMemories)
         ? record.initialMemories.filter((memory): memory is string => typeof memory === "string")
         : [],

@@ -12,6 +12,7 @@ export interface BotRecord {
   model: string;
   instructions: string;
   modelCredentialId: string | null;
+  modelChannelId: string | null;
   noticeReady: boolean;
   updatedAt: string;
 }
@@ -22,6 +23,7 @@ export interface BotDraft {
   model: string;
   instructions?: string;
   modelCredentialId?: string | null;
+  modelChannelId?: string | null;
   noticeReady?: boolean;
 }
 
@@ -31,6 +33,7 @@ export interface BotPatch {
   avatar?: string | null;
   model?: string;
   instructions?: string;
+  modelChannelId?: string | null;
 }
 
 export interface BotStore {
@@ -41,6 +44,7 @@ export interface BotStore {
   insert(scope: UserScope, draft: BotDraft): BotRecord;
   update(scope: UserScope, id: string, patch: BotPatch): boolean;
   setCredential(scope: UserScope, id: string, credentialId: string): boolean;
+  setModelBinding(scope: UserScope, id: string, binding: { model: string; modelChannelId: string | null; modelCredentialId: string | null }): boolean;
   markNoticeReady(scope: UserScope, id: string): boolean;
   softDelete(scope: UserScope, id: string): boolean;
   /** 签发凭据失败时删掉刚插入、还没有凭据的 bot。 */
@@ -86,6 +90,7 @@ export function botRepository(db: AppDatabase): BotStore {
           model: draft.model,
           instructions: draft.instructions ?? "",
           modelCredentialId: draft.modelCredentialId ?? null,
+          modelChannelId: draft.modelChannelId ?? null,
           noticeReady: draft.noticeReady ?? true,
           createdAt: now,
           updatedAt: now,
@@ -107,6 +112,7 @@ export function botRepository(db: AppDatabase): BotStore {
           ...(patch.bio !== undefined ? { bio: patch.bio } : {}),
           ...(patch.avatar !== undefined ? { avatar: patch.avatar } : {}),
           ...(patch.model !== undefined ? { model: patch.model } : {}),
+          ...(patch.modelChannelId !== undefined ? { modelChannelId: patch.modelChannelId } : {}),
           ...(patch.instructions !== undefined ? { instructions: patch.instructions } : {}),
           updatedAt: new Date().toISOString(),
         })
@@ -118,6 +124,19 @@ export function botRepository(db: AppDatabase): BotStore {
       const result = db
         .update(bots)
         .set({ modelCredentialId: credentialId, updatedAt: new Date().toISOString() })
+        .where(and(eq(bots.id, id), eq(bots.userId, scope.userId), isNull(bots.deletedAt)))
+        .run();
+      return result.changes > 0;
+    },
+    setModelBinding(scope, id, binding) {
+      const result = db
+        .update(bots)
+        .set({
+          model: binding.model,
+          modelChannelId: binding.modelChannelId,
+          modelCredentialId: binding.modelCredentialId,
+          updatedAt: new Date().toISOString(),
+        })
         .where(and(eq(bots.id, id), eq(bots.userId, scope.userId), isNull(bots.deletedAt)))
         .run();
       return result.changes > 0;
@@ -171,6 +190,7 @@ function toRecord(row: typeof bots.$inferSelect): BotRecord {
     model: row.model,
     instructions: row.instructions,
     modelCredentialId: row.modelCredentialId,
+    modelChannelId: row.modelChannelId,
     noticeReady: row.noticeReady,
     updatedAt: row.updatedAt,
   };

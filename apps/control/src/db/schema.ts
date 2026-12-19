@@ -86,6 +86,24 @@ export const machines = sqliteTable(
   (table) => [uniqueIndex("machines_user_id_unique").on(table.userId)],
 );
 
+export const modelChannels = sqliteTable(
+  "model_channels",
+  {
+    id: text("id").primaryKey(),
+    name: text("name").notNull(),
+    baseUrl: text("base_url").notNull(),
+    apiType: text("api_type").notNull().default("openai-completions"),
+    apiKeyEnc: text("api_key_enc").notNull().default(""),
+    modelsJson: text("models_json").notNull().default("[]"),
+    allowCustomModels: integer("allow_custom_models", { mode: "boolean" }).notNull().default(false),
+    enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
+    isDefault: integer("is_default", { mode: "boolean" }).notNull().default(false),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+  },
+  (table) => [uniqueIndex("model_channels_name_unique").on(table.name)],
+);
+
 export const bots = sqliteTable("bots", {
   id: text("id").primaryKey(),
   userId: text("user_id")
@@ -97,6 +115,7 @@ export const bots = sqliteTable("bots", {
   instructions: text("instructions").notNull().default(""),
   model: text("model").notNull(),
   modelCredentialId: text("model_credential_id").references((): AnySQLiteColumn => modelCredentials.id),
+  modelChannelId: text("model_channel_id").references((): AnySQLiteColumn => modelChannels.id),
   displayNo: integer("display_no"),
   settingsJson: text("settings_json").notNull().default("{}"),
   noticeReady: integer("notice_ready", { mode: "boolean" }).notNull().default(true),

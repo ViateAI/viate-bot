@@ -14,7 +14,7 @@ import {
   type Usage,
   type UserMessage,
 } from "@earendil-works/pi-ai";
-import type { ControlConfig } from "../config.js";
+import type { ControlConfig, ModelApi } from "../config.js";
 import { emitOps, opsMinutes } from "../ops/rollup.js";
 import type { AppDatabase } from "../db/index.js";
 import { settingsRepository } from "../db/settings.js";
@@ -47,6 +47,8 @@ export interface GatewayTask {
   segmentStartedAt: number | null;
   /** 任务开始时的预算快照。0 表示不限制。缺省时用环境配置。 */
   tokenBudget?: number;
+  /** 本次任务绑定了后台本地渠道：模型白名单与上游由渠道快照决定，不走 VB_MODELS。 */
+  localChannel?: boolean;
   lengthContinuations?: number;
   /** 摘要调用记用量和 token 预算，不占 VB_MAX_TASK_STEPS。 */
   skipStep?: boolean;
@@ -106,7 +108,7 @@ export function createGateway(deps: GatewayDeps): (
         record(deps, currentTask, current.id, emptyUsage(), now(), 0, limit, "model.request");
         return;
       }
-      if (deps.config.models.length > 0 && !deps.config.models.includes(current.id)) {
+      if (!currentTask.localChannel && deps.config.models.length > 0 && !deps.config.models.includes(current.id)) {
         pushError(target, current, `模型不在白名单内: ${current.id}`);
         record(deps, currentTask, current.id, emptyUsage(), now(), 0, `模型不在白名单内: ${current.id}`, "model.request");
         return;
@@ -172,7 +174,7 @@ export function createGateway(deps: GatewayDeps): (
           const response = await fetchImpl(endpoint(deps.config, current), {
             method: "POST",
             headers: {
-              authorization: `Bearer ${secret}`,
+              ...(secret.length > 0 ? { authorization: `Bearer ${secret}` } : {}),
               "content-type": "application/json",
             },
             body: JSON.stringify(requestBody(deps.config, current, systemPrompt, messages, tools, maxTokens)),
@@ -318,7 +320,8 @@ function requestParts(context: Context): { system: string; messages: Conversatio
 }
 
 function endpoint(config: ControlConfig, model: Model<Api>): string {
-  const path = config.modelApi === "openai-responses" ? "responses" : "chat/completions";
+  const api = model.api ?? config.modelApi;
+  const path = api === "openai-responses" ? "responses" : "chat/completions";
   const base = model.baseUrl || config.modelBaseUrl;
   const trimmed = base.endsWith("/") ? base : `${base}/`;
   return new URL(path, trimmed).toString();
@@ -332,7 +335,7 @@ function requestBody(
   tools: ToolDeclaration[] | undefined,
   maxTokens: number,
 ): unknown {
-  if (config.modelApi === "openai-responses") {
+  if ((model.api ?? config.modelApi) === "openai-responses") {
     return {
       model: model.id,
       instructions: systemPrompt,
@@ -945,18 +948,26 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-export function buildModel(config: ControlConfig, modelId: string): Model<Api> {
+export interface ModelOverrides {
+  api?: ModelApi;
+  baseUrl?: string;
+  input?: Array<"text" | "image">;
+  contextWindow?: number;
+  maxTokens?: number;
+}
+
+export function buildModel(config: ControlConfig, modelId: string, overrides: ModelOverrides = {}): Model<Api> {
   return {
     id: modelId,
     name: modelId,
-    api: config.modelApi,
+    api: overrides.api ?? config.modelApi,
     provider: "viate-bot",
-    baseUrl: config.modelBaseUrl,
+    baseUrl: overrides.baseUrl ?? config.modelBaseUrl,
     reasoning: false,
-    input: config.visionModels.includes(modelId) ? ["text", "image"] : ["text"],
+    input: overrides.input ?? (config.visionModels.includes(modelId) ? ["text", "image"] : ["text"]),
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: config.modelContextTokens,
-    maxTokens: config.modelMaxTokens,
+    contextWindow: overrides.contextWindow ?? config.modelContextTokens,
+    maxTokens: overrides.maxTokens ?? config.modelMaxTokens,
   };
 }
 

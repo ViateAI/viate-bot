@@ -1,7 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent, type KeyboardEvent } from "react";
-import { api, uploadAttachment, taskLabel, type Bot, type ChatMessage, type MemoryItem, type Step, type Task, type ToolSummary } from "./api.js";
+import { api, uploadAttachment, taskLabel, type Bot, type ChatMessage, type MemoryItem, type ModelCatalog, type Step, type Task, type ToolSummary } from "./api.js";
+import { ChannelModelPicker, deriveProfileSelection } from "./model-picker.js";
 import { AttachmentCards, ComposerSend, PendingAttachments, composerEnterSubmits, reserveIncoming, sendBlocked, withoutSent, type LocalFile, type PendingItem } from "./attachments.js";
 import { showContinueButton } from "./task-limit.js";
 import { activityLine } from "./activity.js";
@@ -605,12 +606,14 @@ export function ChatPage({ botId, requestedConversationId }: { botId: string; re
         }} />
       ) : null}
       <ProfilePanel
+        key={botId}
         showProcess={tasks.data?.showProcess === true}
         botId={botId}
         name={name}
         bio={bot.data?.bot.bio ?? ""}
         avatarUrl={botAvatarUrl(botId, bot.data?.bot.avatar, bot.data?.bot.updatedAt)}
         model={bot.data?.bot.model ?? ""}
+        modelChannelId={bot.data?.bot.modelChannelId ?? null}
         instructions={bot.data?.bot.instructions ?? ""}
         primary={bot.data?.bot.primary === true}
         deleting={removeBot.isPending}
@@ -646,6 +649,7 @@ function ProfilePanel({
   bio,
   avatarUrl,
   model,
+  modelChannelId,
   instructions,
   primary,
   deleting,
@@ -668,6 +672,7 @@ function ProfilePanel({
   bio: string;
   avatarUrl: string | undefined;
   model: string;
+  modelChannelId: string | null;
   instructions: string;
   primary: boolean;
   deleting: boolean;
@@ -690,6 +695,37 @@ function ProfilePanel({
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const [tab, setTab] = useState<"activity" | "library">("activity");
+  const queryClient = useQueryClient();
+  const models = useQuery({ queryKey: ["models"], queryFn: () => api<ModelCatalog>("/api/models") });
+  const channels = models.data?.channels ?? [];
+  const derived = deriveProfileSelection(channels, modelChannelId, model);
+  const [editSelection, setEditSelection] = useState<{ channelId: string; model: string } | null>(null);
+  const selection = editSelection ?? derived;
+  const [switchSaved, setSwitchSaved] = useState("");
+  const [switchError, setSwitchError] = useState("");
+  const switchModel = useMutation({
+    mutationFn: () =>
+      api<{ bot: Bot }>(`/api/bots/${botId}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          channelId: selection.channelId || null,
+          model: selection.model,
+        }),
+      }),
+    onSuccess: async (result) => {
+      setEditSelection(null);
+      setSwitchError("");
+      setSwitchSaved("已切换，下一次新任务生效");
+      queryClient.setQueryData<{ bot: Bot }>(["bot", botId], (previous) => (previous ? { ...previous, bot: result.bot } : previous));
+      await queryClient.invalidateQueries({ queryKey: ["bot", botId] });
+      await queryClient.invalidateQueries({ queryKey: ["bots"] });
+    },
+    onError: (caught: Error) => {
+      setSwitchSaved("");
+      setSwitchError(caught.message);
+    },
+  });
+  const switchDirty = selection.channelId !== (modelChannelId ?? "") || selection.model !== model;
   useEffect(() => {
     if (!sheet) return;
     const modal = typeof window.matchMedia === "function" && window.matchMedia("(max-width: 1023px)").matches;
@@ -754,6 +790,34 @@ function ProfilePanel({
       <div className={`min-h-0 flex-1 overflow-y-auto px-4 py-4 ${tab === "activity" ? "" : "hidden"}`}>
         <div className="grid gap-6">
           <Routines botId={botId} />
+          {channels.length > 0 ? (
+            <section data-testid="bot-model-switch" className="grid gap-2">
+              <h3 className="px-1 text-xs text-muted">渠道与模型</h3>
+              <p className="px-1 text-xs text-muted">切换后对下一次新任务生效，不中断当前进行中的任务。</p>
+              <ChannelModelPicker
+                channels={channels}
+                channelId={selection.channelId}
+                model={selection.model}
+                onChange={(next) => {
+                  setEditSelection(next);
+                  setSwitchSaved("");
+                  setSwitchError("");
+                }}
+                prefix="profile"
+              />
+              <button
+                data-testid="bot-model-save"
+                type="button"
+                className="ui-btn w-full"
+                disabled={!switchDirty || switchModel.isPending}
+                onClick={() => switchModel.mutate()}
+              >
+                {switchModel.isPending ? "正在切换…" : "保存渠道与模型"}
+              </button>
+              {switchSaved ? <p role="status" className="px-1 text-xs text-ok">{switchSaved}</p> : null}
+              {switchError ? <p role="alert" className="px-1 text-xs text-danger">{switchError}</p> : null}
+            </section>
+          ) : null}
           <section>
             <h3 className="px-1 text-xs text-muted">电脑</h3>
             <button

@@ -61,12 +61,33 @@ export interface MemoryItem {
   updatedAt: string;
 }
 
+export interface ChannelModelOption {
+  id: string;
+  label?: string;
+  vision?: boolean;
+}
+
+export interface ModelChannelChoice {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  allowCustomModels: boolean;
+  models: ChannelModelOption[];
+}
+
+export interface ModelCatalog {
+  models: string[];
+  unrestricted: boolean;
+  channels?: ModelChannelChoice[];
+}
+
 export interface Bot {
   id: string;
   name: string;
   bio: string;
   avatar: string | null;
   model: string;
+  modelChannelId?: string | null;
   instructions: string;
   updatedAt?: string;
   activity?: { state: "waiting_approval" | "waiting_input" | "waiting_takeover" | "queued" | "running"; label?: string } | null;

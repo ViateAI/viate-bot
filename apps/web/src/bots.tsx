@@ -1,7 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { useState, type FormEvent } from "react";
-import { api, type Bot, type Me } from "./api.js";
+import { useEffect, useState, type FormEvent } from "react";
+import { api, type Bot, type Me, type ModelCatalog } from "./api.js";
+import { ChannelModelPicker, defaultChannelFor, firstChannelModel } from "./model-picker.js";
 import { botAvatarUrl } from "./avatar-url.js";
 import { BotMark, presenceFromTask } from "./presence.js";
 
@@ -51,8 +52,9 @@ export function BotSidebar({ activeId }: { activeId?: string | undefined }) {
   const bots = useQuery({ queryKey: ["bots"], queryFn: () => api<{ bots: Bot[] }>("/api/bots"), refetchInterval: 1000 });
   const models = useQuery({
     queryKey: ["models"],
-    queryFn: () => api<{ models: string[]; unrestricted: boolean }>("/api/models"),
+    queryFn: () => api<ModelCatalog>("/api/models"),
   });
+  const channels = models.data?.channels ?? [];
   const choices = modelChoices(
     models.data,
     (bots.data?.bots ?? []).map((bot) => bot.model),
@@ -60,17 +62,32 @@ export function BotSidebar({ activeId }: { activeId?: string | undefined }) {
   const [query, setQuery] = useState("");
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState("");
+  const [channelId, setChannelId] = useState("");
   const [model, setModel] = useState("");
   const [instructions, setInstructions] = useState("");
   const [error, setError] = useState("");
+  useEffect(() => {
+    if (channels.length === 0) return;
+    if (channels.some((channel) => channel.id === channelId)) return;
+    const channel = defaultChannelFor(channels);
+    if (!channel) return;
+    setChannelId(channel.id);
+    setModel((current) => (current && channel.models.some((item) => item.id === current) ? current : firstChannelModel(channel)));
+  }, [channels, channelId]);
   const create = useMutation({
     mutationFn: () =>
       api<{ bot: Bot }>("/api/bots", {
         method: "POST",
-        body: JSON.stringify({ name, model, instructions }),
+        body: JSON.stringify({
+          name,
+          model,
+          ...(channels.length > 0 && channelId ? { channelId } : {}),
+          instructions,
+        }),
       }),
     onSuccess: async (result) => {
       setName("");
+      setChannelId("");
       setModel("");
       setInstructions("");
       setError("");
@@ -170,24 +187,37 @@ export function BotSidebar({ activeId }: { activeId?: string | undefined }) {
                 名字
                 <input data-testid="bot-name" className={field} value={name} onChange={(event) => setName(event.target.value)} required />
               </label>
-              <label className="grid gap-1 text-sm">
-                模型
-                <input
-                  data-testid="bot-model"
-                  className={field}
-                  value={model}
-                  list="model-choices"
-                  placeholder="例如 grok-4.7"
-                  onChange={(event) => setModel(event.target.value)}
-                  required
+              {channels.length > 0 ? (
+                <ChannelModelPicker
+                  channels={channels}
+                  channelId={channelId}
+                  model={model}
+                  onChange={(next) => {
+                    setChannelId(next.channelId);
+                    setModel(next.model);
+                  }}
+                  prefix="bot"
                 />
-                <datalist id="model-choices">
-                  {choices.map((item) => (
-                    <option key={item} value={item} />
-                  ))}
-                </datalist>
-                {models.data?.unrestricted ? <span className="text-xs text-muted">可从建议里选，也可以输入其他模型名。</span> : null}
-              </label>
+              ) : (
+                <label className="grid gap-1 text-sm">
+                  模型
+                  <input
+                    data-testid="bot-model"
+                    className={field}
+                    value={model}
+                    list="model-choices"
+                    placeholder="例如 grok-4.7"
+                    onChange={(event) => setModel(event.target.value)}
+                    required
+                  />
+                  <datalist id="model-choices">
+                    {choices.map((item) => (
+                      <option key={item} value={item} />
+                    ))}
+                  </datalist>
+                  {models.data?.unrestricted ? <span className="text-xs text-muted">可从建议里选，也可以输入其他模型名。</span> : null}
+                </label>
+              )}
               <label className="grid gap-1 text-sm">
                 指令
                 <textarea

@@ -79,6 +79,15 @@ async function main(): Promise<void> {
   const idp = provider.listen(ports.idp, "127.0.0.1");
   if (!idp.listening) await once(idp, "listening");
   const model = await startFakeModel(ports.model);
+  const channelA = await startFakeModel(0, { label: "渠道甲", models: ["fake", "e2e-a-two"] });
+  const channelB = await startFakeModel(0, { label: "渠道乙", models: ["e2e-b-model"] });
+  const portOf = (server: ReturnType<typeof createServer>): number => {
+    const address = server.address();
+    if (address === null || typeof address === "string") throw new Error("假上游没有监听端口");
+    return address.port;
+  };
+  process.env.VB_E2E_CHANNEL_A_URL = `http://127.0.0.1:${portOf(channelA)}/v1`;
+  process.env.VB_E2E_CHANNEL_B_URL = `http://127.0.0.1:${portOf(channelB)}/v1`;
   const machine = await startFakeMachine(ports.machine, "token-e2e");
   const control = spawn(process.execPath, [join(root, "apps/control/node_modules/tsx/dist/cli.mjs"), "src/main.ts"], {
     cwd: join(root, "apps/control"),
@@ -131,6 +140,8 @@ async function main(): Promise<void> {
     for (const child of children) stopChild(child);
     await close(idp);
     await close(model);
+    await close(channelA);
+    await close(channelB);
     await close(machine);
     rmSync(dataDir, { recursive: true, force: true });
   }
