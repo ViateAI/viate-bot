@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.3.0](https://github.com/ViateAI/viate-bot/compare/v0.2.1...v0.3.0) (2026-12-19)
+
+
+### Features
+
+* decouple model channels from Viate integration ([45678b7](https://github.com/ViateAI/viate-bot/commit/45678b74edf7eeb77e0a2c3dd000e5a5441102c7))
+* **feed:** show what every partner did in one feed ([214986b](https://github.com/ViateAI/viate-bot/commit/214986bc16fc4662a73e0d3fe2d8872f1bc322e4))
+* **goals:** proactively review goals and propose next steps ([f3d3f64](https://github.com/ViateAI/viate-bot/commit/f3d3f649c2ef4db7bcaceeae285167ac780b94d3))
+* grade approvals and grant reversible work for one task ([d99b1af](https://github.com/ViateAI/viate-bot/commit/d99b1af71f2c77aa18838a5f4b59a1fe8c903da2))
+* let bots message other users in one deployment ([4586f83](https://github.com/ViateAI/viate-bot/commit/4586f83caf5e97cf9035524693f4c10192cf4452))
+* let bots send messages to the user's other bots ([0c1932a](https://github.com/ViateAI/viate-bot/commit/0c1932ae0e5179c3d65eb7aac8cf0542c002de9e))
+* provision from role templates and show member cost ([17d2a82](https://github.com/ViateAI/viate-bot/commit/17d2a82e1535834589f8eb62c07a2d76f7f4337c))
+* record routine runs and alert on silent failures ([b4e574e](https://github.com/ViateAI/viate-bot/commit/b4e574e225bf98703f3e9313d0bd5d38602f7f11))
+* review skill drafts before they reach any bot ([2f017e7](https://github.com/ViateAI/viate-bot/commit/2f017e7e63ff83b71790326e6369667d7cfbec56))
+* show partner activity and summarize tool results ([50f258d](https://github.com/ViateAI/viate-bot/commit/50f258dda319e3a935903273bcfcc56e9134eb1b))
+* **web:** align work pages left and unify master-detail layouts ([558c966](https://github.com/ViateAI/viate-bot/commit/558c966735912ada2e139de23f7d89dc0f4a6952))
+* **web:** polish chat, roster, and tool-result reading ([e10d305](https://github.com/ViateAI/viate-bot/commit/e10d30504d06cd8d86c413d87c84fe592d653034))
+
+
+### Bug Fixes
+
+* **web:** resolve Impeccable contrast, overflow, label and hierarchy findings ([97b0ba1](https://github.com/ViateAI/viate-bot/commit/97b0ba100337c68f3a6876d667325ae483487e30))
+
 ## [0.2.1](https://github.com/ViateAI/viate-bot/compare/v0.2.0...v0.2.1) (2026-11-23)
 
 
